@@ -293,6 +293,64 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         self.assertEqual(self.db.ls_vendor_packages.count_documents(
             {'purchase_reference': reference}), 1)
 
+    # --- installer link: the website's own /laptopseal/download route (phones get a notice) ---
+
+    SITE_DOWNLOAD = 'https://lightideastechnology.com.ng/laptopseal/download'
+    DESKTOP = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+    PHONE = {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile'}
+
+    def _email_for_package(self):
+        package = {'plan_id': 'single', 'max_devices': 1, 'amount_kobo': 200000,
+                   'issued_at': dt.datetime(2026, 12, 2), 'expires_at': dt.datetime(2027, 1, 1),
+                   'purchase_reference': 'LSV_synthetic_reference_123'}
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}),              patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
+            self.assertTrue(self.backend._send_vendor_package_email(package, EMAIL))
+        return sender.call_args.args[2], sender.call_args.args[3]   # html, text
+
+    def test_email_links_to_the_website_download_route_not_the_github_file(self):
+        html, text = self._email_for_package()
+        self.assertIn(self.SITE_DOWNLOAD, text)
+        self.assertIn('href="' + self.SITE_DOWNLOAD + '"', html)
+        self.assertNotIn('github.com', text)
+        self.assertNotIn('github.com', html)
+        live = self.client.get('/laptopseal/version.json').json
+        self.assertIn('version ' + live['version'], text)
+        self.assertIn('unknown publisher', text)
+        self.assertNotIn('activation key', text.lower())
+
+    def test_the_linked_route_sends_desktops_to_the_installer_and_phones_to_a_notice(self):
+        desktop = self.client.get('/laptopseal/download', headers=self.DESKTOP)
+        self.assertEqual(desktop.status_code, 302)
+        self.assertEqual(desktop.headers['Location'],
+                         self.client.get('/laptopseal/version.json').json['url'])
+        phone = self.client.get('/laptopseal/download', headers=self.PHONE)
+        self.assertEqual(phone.status_code, 200)            # notice page, no file
+        self.assertNotIn('Location', phone.headers)
+        # One source of truth: change the setting and the route (and so the link) follows.
+        with patch.object(self.backend, 'LAPTOPSEAL_SETUP_URL', 'https://example.test/new.exe'),              patch.object(self.backend, 'LAPTOPSEAL_LATEST_VERSION', '9.9.9'):
+            self.assertEqual(self.client.get('/laptopseal/download',
+                                             headers=self.DESKTOP).headers['Location'],
+                             'https://example.test/new.exe')
+            self.assertIn('version 9.9.9', self._email_for_package()[1])
+            self.assertIn(self.SITE_DOWNLOAD, self._email_for_package()[1])
+
+    def test_confirmation_page_links_to_the_download_route_only_after_payment_is_confirmed(self):
+        reference = self.intent()
+        page = self.client.get('/laptopseal/vendor/confirmation')   # intent exists, no package yet
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b'Payment not yet confirmed', page.data)
+        self.assertNotIn(b'Download LaptopSeal', page.data)
+        self.assertEqual(self.verify(reference, self.transaction(reference)).status_code, 200)
+        page = self.client.get('/laptopseal/vendor/confirmation')
+        self.assertIn(b'Payment confirmed', page.data)
+        self.assertIn(b'Download LaptopSeal for Windows', page.data)
+        self.assertIn(b'href="/laptopseal/download"', page.data)
+        self.assertNotIn(b'github.com', page.data)
+        self.assertIn(b'unknown publisher', page.data)
+        with patch.object(self.backend, 'LAPTOPSEAL_LATEST_VERSION', '9.9.9'):
+            page = self.client.get('/laptopseal/vendor/confirmation')
+        self.assertIn(b'version 9.9.9', page.data)
+
 
 if __name__ == '__main__':
     unittest.main()

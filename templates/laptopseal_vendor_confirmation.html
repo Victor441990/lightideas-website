@@ -24,6 +24,10 @@
       {% if package %}<div class="summary"><span>Expires</span><strong>{{ package.expires_at.strftime('%d %B %Y %H:%M UTC') }}</strong></div>{% endif %}
       <p>Purchase email: {{ email }}</p>
       {% if not package %}<button id="retry-verification" type="button">Retry payment verification</button>{% endif %}
+      {% if package and installer_url %}
+      <p><strong>Get the app:</strong> <a href="{{ installer_url }}">Download LaptopSeal for Windows (version {{ installer_version }})</a></p>
+      <p>Install it on the laptop you want to activate. Windows may show an "unknown publisher" screen because the installer is not code-signed yet; choose <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
+      {% endif %}
       <p><a href="/laptopseal/vendor">Open the secure vendor portal</a></p>
     </section>
   </main>

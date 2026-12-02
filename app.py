@@ -1412,6 +1412,10 @@ def _send_vendor_package_email(package, email):
     purchased = package['issued_at'].strftime('%d %B %Y %H:%M UTC')
     expiry = package['expires_at'].strftime('%d %B %Y %H:%M UTC')
     portal = 'https://lightideastechnology.com.ng/laptopseal/vendor'
+    # The website's own download route: it sends desktops to the installer and shows phones a notice.
+    installer, version = 'https://lightideastechnology.com.ng/laptopseal/download', LAPTOPSEAL_LATEST_VERSION
+    unsigned_note = ('Windows may show an "unknown publisher" screen because the installer '
+                     'is not code-signed yet; choose More info, then Run anyway.')
     steps = ('Install LaptopSeal on the laptop.', 'Open LaptopSeal.',
              'Select Activate with QR Code.', 'Open the portal link on your phone.',
              'Verify your email when requested.', 'Scan the laptop QR code.',
@@ -1419,14 +1423,18 @@ def _send_vendor_package_email(package, email):
     text = (f'Your LaptopSeal {name} package supports {package["max_devices"]} laptops.\n'
             f'Price paid: {price}\nPurchase date: {purchased}\nExpires: {expiry}\n'
             f'Purchase reference: {package["purchase_reference"]}\n'
-            f'Verify your email at {portal}. Keep this link for future activations.\n\n'
+            f'Verify your email at {portal}. Keep this link for future activations.\n'
+            f'Download LaptopSeal for Windows (version {version}): {installer}\n'
+            f'{unsigned_note}\n\n'
             + '\n'.join(f'{number}. {step}' for number, step in enumerate(steps, 1)))
     html = ('<p>Your LaptopSeal ' + html_escape(name) + ' package supports '
             + str(package['max_devices']) + ' laptops.</p><p>Price paid: '
             + html_escape(price) + '<br>Purchase date: ' + html_escape(purchased)
             + '<br>Expires: ' + html_escape(expiry) + '<br>Purchase reference: '
             + html_escape(package['purchase_reference']) + '</p><p><a href="' + portal
-            + '">Open the vendor portal on your phone</a>. Keep this link for future activations; email verification may be required again.</p><ol>'
+            + '">Open the vendor portal on your phone</a>. Keep this link for future activations; email verification may be required again.</p><p><a href="'
+            + html_escape(installer) + '">Download LaptopSeal for Windows (version '
+            + html_escape(version) + ')</a>. ' + html_escape(unsigned_note) + '</p><ol>'
             + ''.join('<li>' + html_escape(step) + '</li>' for step in steps) + '</ol>')
     try:
         return bool(send_brevo_email(email, 'Your LaptopSeal vendor package', html, text))
@@ -2298,7 +2306,8 @@ def laptopseal_vendor_confirmation():
     response = app.make_response(render_template(
         'laptopseal_vendor_confirmation.html', reference=reference,
         package=package, plan_id=intent['plan_id'], email=intent['email'],
-        max_devices=VENDOR_PLANS[intent['plan_id']]['max_devices']))
+        max_devices=VENDOR_PLANS[intent['plan_id']]['max_devices'],
+        installer_url=url_for('laptopseal_download'), installer_version=LAPTOPSEAL_LATEST_VERSION))
     response.headers['Cache-Control'] = 'no-store'
     return response
 
