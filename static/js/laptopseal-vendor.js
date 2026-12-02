@@ -61,7 +61,10 @@
     list.replaceChildren();
     if (!packages.length) {
       const empty = document.createElement('p');
-      empty.textContent = 'No vendor packages are available for this verified email.';
+      const plans = document.createElement('a');
+      plans.href = '/laptopseal#plans';
+      plans.textContent = 'see the plans';
+      empty.append('No package found for that email. Check for typos, or ', plans, '.');
       list.append(empty);
       return;
     }
@@ -232,6 +235,19 @@
     try { await call('/auth/logout', 'POST', {}, true); csrf = null; challenge = null; stopCamera(); show('email'); }
     catch (error) { notice(error.message, true); }
   });
+
+  // Arriving from the pricing page's "Already paid?" box: pre-fill the email. It travels in the
+  // URL fragment (#email=...), which is never sent to the server. Nothing is looked up or sent here;
+  // the person still presses "Send sign-in code" and verifies by email as usual.
+  (function prefillEmail() {
+    const match = /^#email=(.+)$/.exec(window.location.hash || '');
+    if (!match) return;
+    try {
+      const value = decodeURIComponent(match[1]).trim();
+      if (value && value.length <= 254) byId('vendor-email').value = value;
+    } catch (_) { /* a malformed fragment is simply ignored */ }
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+  })();
 
   call('/session').then(data => { csrf = data.csrf_token; return dashboard(); })
     .catch(() => show('email'));

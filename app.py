@@ -1342,13 +1342,56 @@ def laptopcare_mark_used(sub_id):
     )
     return jsonify({'success': True, 'used': used + 1, 'limit': limit})
 
+# Pricing-page wording only. Prices and laptop counts are NEVER written here: they come from
+# VENDOR_PLANS, the same table the vendor checkout charges from, so the page cannot drift.
+VENDOR_PLAN_CARDS = {
+    'single': {'badge': 'SINGLE', 'badge_class': 'badge-dark', 'bullets': [
+        'All 15 Modules', 'Full Diagnostic Report', 'Activate via phone QR',
+        'Free updates while active']},
+    'basic': {'badge': 'RESELLER', 'badge_class': 'badge-green', 'bullets': [
+        'All 15 Modules', 'Any {n} laptops', 'Each activates by phone QR',
+        'Free updates while active']},
+    'business': {'badge': 'BEST VALUE', 'badge_class': 'badge-gold', 'featured': True, 'bullets': [
+        'All 15 Modules', 'Any {n} laptops', 'Activate via phone QR',
+        'Best for active resellers', 'Free updates while active']},
+    'unlimited': {'badge': 'UNLIMITED', 'badge_class': 'badge-dark', 'up_to': True, 'bullets': [
+        'All 15 Modules', 'Up to {n} laptops', 'Activate via phone QR',
+        'Best for big dealers', 'Free updates while active']},
+}
+
+
+def _pricing_cards():
+    cards = []
+    for plan_id in ('single', 'basic', 'business', 'unlimited'):
+        plan, style = VENDOR_PLANS[plan_id], VENDOR_PLAN_CARDS[plan_id]
+        count, price = plan['max_devices'], plan['amount_kobo'] // 100
+        laptops = str(count) + (' laptop' if count == 1 else ' laptops')
+        cards.append({
+            'id': plan_id, 'name': plan_id.capitalize(), 'badge': style['badge'],
+            'badge_class': style['badge_class'], 'featured': bool(style.get('featured')),
+            'price': price, 'price_text': '₦' + format(price, ','),
+            'period': ('Up to ' if style.get('up_to') else '') + laptops + ' / 30 days',
+            'bullets': [bullet.format(n=count) for bullet in style['bullets']],
+        })
+    return cards
+
+
+def _vendor_checkout_enabled():
+    """Same test the purchase page uses: switched on AND correctly configured."""
+    return (os.environ.get('LAPTOPSEAL_VENDOR_PAYMENTS_ENABLED') == '1'
+            and _vendor_payment_configuration_error() is None)
+
+
 @app.route('/laptopseal')
 def laptopseal():
-    # Checkout is explicitly disabled until a sandbox/production release is
-    # approved.  The browser never contains a fallback live key.
-    return render_template('laptopseal.html',
-                           paystack_public_key=os.environ.get('PAYSTACK_PUBLIC_KEY', ''),
-                           payments_enabled=os.environ.get('LAPTOPSEAL_PAYMENTS_ENABLED') == '1')
+    cards = _pricing_cards()
+    cheapest = cards[0]['price']
+    return render_template(
+        'laptopseal.html', cards=cards, checkout_enabled=_vendor_checkout_enabled(),
+        starting_price_text=cards[0]['price_text'],
+        starting_short=('₦' + str(cheapest // 1000) + 'K') if cheapest % 1000 == 0
+        else cards[0]['price_text'],
+        unlimited_cap=VENDOR_PLANS['unlimited']['max_devices'])
 
 @app.route('/laptopseal/tool')
 def laptopseal_tool():
