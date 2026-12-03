@@ -13,6 +13,7 @@ from owner_master_security import (
     opaque_id, valid_master_key, verify_master_key,
 )
 from laptopseal_security import PLANS, token_hash
+import laptopseal_vendor_access
 from werkzeug.security import generate_password_hash, check_password_hash
 
 
@@ -88,6 +89,7 @@ class OwnerMasterTests(unittest.TestCase):
             'valid_master_key': valid_master_key, 'device_token_hash': device_token_hash,
             'new_device_token': new_device_token, 'opaque_id': opaque_id,
             'token_hash': token_hash, 'jsonify': lambda value: value,
+            'vendor_access': laptopseal_vendor_access,
             'ReturnDocument': SimpleNamespace(AFTER=True),
             'session': {'admin_logged_in': True},
             'get_ls_owner_key_col': lambda: self.collections['owner_key'],

@@ -79,7 +79,7 @@ def require_vendor_payment_indexes(db):
             raise RuntimeError('Vendor payment indexes are not ready.')
 
 
-def issue_paid_vendor_package(db, intent, transaction, *, now=None):
+def issue_paid_vendor_package(db, intent, transaction, *, now=None, extra_fields=None):
     """Return (package, created); a retry repairs intent state without reissuing."""
     require_vendor_payment_indexes(db)
     paid_at = verified_vendor_payment(transaction, intent, now=now)
@@ -114,6 +114,8 @@ def issue_paid_vendor_package(db, intent, transaction, *, now=None):
             'environment': intent['environment'], 'status': 'active',
             'delivery_status': 'pending', 'created_at': _stored(now or utcnow()),
         }
+        if extra_fields:
+            package.update(extra_fields)        # e.g. the activation key hash; new packages only
         try:
             db.ls_vendor_packages.insert_one(package)
             existing, created = package, True

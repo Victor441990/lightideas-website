@@ -12,7 +12,15 @@
     <section class="panel">
       {% if package %}
       <h1>Payment confirmed</h1>
-      <p>Your package is ready. Verify your email in the vendor portal to view it and approve a laptop QR activation.</p>
+      <p>Your package is ready. Your activation key is below, and we are also emailing it to {{ email }}.</p>
+      {% if activation_key %}
+      <p style="margin:0 0 8px"><strong>Your activation key</strong></p>
+      <div class="summary" style="margin-bottom:12px">
+        <code id="activation-key" style="font-family:Consolas,Menlo,monospace;font-size:1.15rem;letter-spacing:1px;color:#f5c542;word-break:break-all">{{ activation_key }}</code>
+        <button type="button" class="secondary" data-copy="activation-key" data-label="Copy key" style="margin:0;white-space:nowrap">Copy key</button>
+      </div>
+      <p>Open LaptopSeal on your first laptop, choose <strong>Enter License Key</strong>, paste the key and click <strong>Activate License</strong>. The key works until {{ package.expires_at.strftime('%d %B %Y') }}, and it ties itself to the first laptop that uses it.</p>
+      {% endif %}
       {% else %}
       <h1>Payment not yet confirmed</h1>
       <p>No package has been issued for this purchase yet. If you completed payment, retry verification of the same reference. This will not start another charge.</p>
@@ -31,6 +39,7 @@
       <p><a href="/laptopseal/vendor">Open the secure vendor portal</a></p>
     </section>
   </main>
+  {% if activation_key %}<script src="{{ url_for('static', filename='js/laptopseal-copy.js') }}" defer></script>{% endif %}
   {% if not package %}
   <script>
     document.getElementById('retry-verification').addEventListener('click', async function () {

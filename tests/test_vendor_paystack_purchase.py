@@ -12,9 +12,11 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import mongomock
+from cryptography.fernet import Fernet
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from laptopseal_vendor import ensure_vendor_indexes
+import laptopseal_vendor_access as vendor_access
 
 
 SECRET = 'sk_test_synthetic_vendor_secret'
@@ -34,6 +36,7 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
             'BREVO_API_KEY': 'synthetic-brevo-key',
             'FLASK_SECRET_KEY': 'synthetic-vendor-session',
             'LAPTOPSEAL_LICENSE_PEPPER': 'synthetic-vendor-pepper-long-enough',
+            'LAPTOPSEAL_DELIVERY_KEY': Fernet.generate_key().decode(),
             'LAPTOPSEAL_VENDOR_TEST_CODE_CAPTURE': '1',
         })
         cls.env.start()
@@ -239,11 +242,16 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         paystack.assert_not_called()
         self.assertEqual(self.db.ls_vendor_packages.count_documents({}), 0)
 
-    def test_production_email_notice_uses_existing_sender_without_a_key(self):
-        package = {'plan_id': 'business', 'max_devices': 20,
+    def keyed(self, package):
+        # Give a hand-made package a real key, exactly as the checkout does.
+        package.update(vendor_access.new_key_fields(vendor_access.cipher_from_env()))
+        return package, vendor_access.reveal_key(package, vendor_access.cipher_from_env())
+
+    def test_production_email_notice_carries_the_activation_key(self):
+        package, key = self.keyed({'plan_id': 'business', 'max_devices': 20,
                    'amount_kobo': 3000000, 'issued_at': dt.datetime(2026, 11, 21),
                    'expires_at': dt.datetime(2027, 1, 1),
-                   'purchase_reference': 'LSV_synthetic_reference_123'}
+                   'purchase_reference': 'LSV_synthetic_reference_123'})
         with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
              patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
             self.assertTrue(self.backend._send_vendor_package_email(package, EMAIL))
@@ -252,8 +260,21 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         self.assertIn('20 laptops', sender.call_args.args[3])
         self.assertIn('₦30,000', sender.call_args.args[3])
         self.assertIn('21 November 2026', sender.call_args.args[3])
-        self.assertIn('Scan the laptop QR code', sender.call_args.args[3])
-        self.assertNotIn('activation key', sender.call_args.args[3].lower())
+        self.assertIn('Scan the laptop QR code', sender.call_args.args[3])      # more laptops, for now
+        self.assertIn('YOUR ACTIVATION KEY', sender.call_args.args[3])
+        self.assertIn(key, sender.call_args.args[3])
+        self.assertIn(key, sender.call_args.args[2])
+        self.assertIn('Enter License Key', sender.call_args.args[3])
+        self.assertTrue(vendor_access.looks_like_key(key))
+
+    def test_email_without_a_readable_key_is_not_sent(self):
+        package = {'plan_id': 'single', 'max_devices': 1, 'amount_kobo': 200000,
+                   'issued_at': dt.datetime(2026, 12, 2), 'expires_at': dt.datetime(2027, 1, 1),
+                   'purchase_reference': 'LSV_synthetic_reference_123'}   # no key on it
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
+            self.assertFalse(self.backend._send_vendor_package_email(package, EMAIL))
+        sender.assert_not_called()
 
     def test_confirmation_email_failure_preserves_issued_package(self):
         reference = self.intent()
@@ -331,6 +352,137 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         self.assertIn('email_confirm: emailConfirm', script)
         self.assertLess(script.index('do not match'), script.index('initialize_payment'))
 
+    # --- activation key: issued with the package, shown, emailed, and usable in the desktop app ---
+
+    HARDWARE_A, HARDWARE_B = 'a1' * 16, 'b2' * 16
+
+    def paid_package(self, plan='basic', client=None):
+        reference = self.intent(plan)
+        self.assertEqual(self.verify(reference, self.transaction(reference, plan)).status_code, 200)
+        return self.db.ls_vendor_packages.find_one({'purchase_reference': reference})
+
+    def key_of(self, package):
+        return vendor_access.reveal_key(package, vendor_access.cipher_from_env())
+
+    def activate(self, key, hardware):
+        with patch.object(self.backend, 'VENDOR_TRANSACTION_RUNNER', lambda callback: callback(None)):
+            return self.client.post('/laptopseal/activate_key', json={'key': key, 'hardware_id': hardware})
+
+    def license_check(self, key, hardware):
+        return self.client.post('/laptopseal/check_license',
+                                json={'token': key, 'hardware_id': hardware}).json
+
+    def test_every_new_package_gets_its_own_key_stored_only_as_a_hash_and_encrypted_copy(self):
+        first, second = self.paid_package('single'), self.paid_package('basic')
+        keys = [self.key_of(first), self.key_of(second)]
+        self.assertTrue(all(vendor_access.looks_like_key(key) for key in keys))
+        self.assertNotEqual(keys[0], keys[1])
+        everything = ''.join(repr(list(self.db[name].find())) for name in self.db.list_collection_names())
+        for key in keys:
+            self.assertNotIn(key, everything)
+            self.assertNotIn(vendor_access.canonical_key(key), everything)
+        self.assertIn('vendor_key_unique', self.db.ls_vendor_packages.index_information())
+
+    def test_confirmation_page_shows_the_key_with_a_copy_button_only_after_payment(self):
+        reference = self.intent()
+        before = self.client.get('/laptopseal/vendor/confirmation').get_data(as_text=True)
+        self.assertNotIn('activation-key', before)
+        self.assertEqual(self.verify(reference, self.transaction(reference)).status_code, 200)
+        package = self.db.ls_vendor_packages.find_one({'purchase_reference': reference})
+        page = self.client.get('/laptopseal/vendor/confirmation').get_data(as_text=True)
+        self.assertIn(self.key_of(package), page)
+        self.assertIn('data-copy="activation-key"', page)
+        self.assertIn('Enter License Key', page)
+        self.assertIn('laptopseal-copy.js', page)
+        stranger = self.backend.app.test_client().get('/laptopseal/vendor/confirmation')
+        self.assertEqual(stranger.status_code, 302)                  # another browser never sees it
+        self.assertNotIn(self.key_of(package), stranger.get_data(as_text=True))
+
+    def test_the_key_activates_the_first_laptop_the_way_the_desktop_app_calls_it(self):
+        package = self.paid_package('basic')
+        key = self.key_of(package)
+        done = self.activate(key, self.HARDWARE_A)
+        self.assertEqual(done.status_code, 200, done.json)
+        self.assertTrue(done.json['success'])
+        self.assertEqual((done.json['tier'], done.json['devices_used'], done.json['max_devices']),
+                         ('basic', 1, 5))
+        status = self.license_check(key, self.HARDWARE_A)
+        self.assertTrue(status['valid'])
+        self.assertIn(status['days_left'], (29, 30))
+        self.assertTrue(status['expires_at_utc'].endswith('+00:00'))
+        again = self.activate(key.lower().replace('-', ''), self.HARDWARE_A)   # typed sloppily, same laptop
+        self.assertTrue(again.json['success'])
+        self.assertEqual(again.json['devices_used'], 1)
+
+    def test_a_second_laptop_cannot_use_the_same_key_and_is_told_why(self):
+        package = self.paid_package('basic')
+        key = self.key_of(package)
+        self.assertTrue(self.activate(key, self.HARDWARE_A).json['success'])
+        refused = self.activate(key, self.HARDWARE_B)
+        self.assertFalse(refused.json['success'])
+        self.assertIn('already tied to another laptop', refused.json['error'])
+        self.assertIn('link', refused.json['error'])
+        self.assertFalse(self.license_check(key, self.HARDWARE_B)['valid'])
+        self.assertTrue(self.license_check(key, self.HARDWARE_A)['valid'])
+
+    def test_unknown_keys_and_other_text_are_refused_without_leaking_anything(self):
+        unknown = self.activate(vendor_access.generate_key(), self.HARDWARE_A)
+        self.assertFalse(unknown.json['success'])
+        self.assertIn('Activation could not be completed', unknown.json['error'])
+        other = self.activate('this-is-not-a-key-at-all-1234567', self.HARDWARE_A)   # older owner/customer path
+        self.assertFalse(other.json['success'])
+        self.assertEqual(self.license_check(vendor_access.generate_key(), self.HARDWARE_A),
+                         {'valid': False, 'tier': 'free'})
+
+    def test_key_attempts_are_rate_limited_per_laptop(self):
+        statuses = [self.activate(vendor_access.generate_key(), self.HARDWARE_A).status_code
+                    for _ in range(14)]
+        self.assertEqual(statuses[:12], [200] * 12)
+        self.assertEqual(statuses[12:], [429, 429])
+
+    def test_checkout_refuses_to_take_money_when_a_key_could_not_be_delivered(self):
+        with patch.dict(os.environ, {'LAPTOPSEAL_DELIVERY_KEY': ''}):
+            result = self.post_intent(email=EMAIL, email_confirm=EMAIL, plan_id='single')
+            self.assertEqual(result.status_code, 503)
+            self.assertIn('Secure activation delivery', result.json['error'])
+            self.assertEqual(self.db.ls_payment_intents.count_documents({}), 0)
+            page = self.client.get('/laptopseal/vendor/purchase').get_data(as_text=True)
+            self.assertIn('Vendor checkout is currently disabled', page)
+
+    def test_the_email_for_a_real_purchase_carries_the_same_key_shown_on_screen(self):
+        reference = self.intent('business')
+        intent = self.db.ls_payment_intents.find_one({'reference': reference})
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True) as sender, \
+             patch.object(self.backend, '_vendor_payment_configuration_error', return_value=None):
+            outcome = self.backend._fulfill_verified_vendor_payment(
+                intent, self.transaction(reference, 'business'))
+        self.assertTrue(outcome['success'])
+        package = self.db.ls_vendor_packages.find_one({'purchase_reference': reference})
+        key = self.key_of(package)
+        sender.assert_called_once()
+        self.assertIn(key, sender.call_args.args[3])
+        self.assertIn(key, sender.call_args.args[2])
+        self.assertEqual(package['delivery_status'], 'sent')
+        page = self.client.get('/laptopseal/vendor/confirmation').get_data(as_text=True)
+        self.assertIn(key, page)
+
+    def test_a_package_that_predates_keys_receives_one_when_fulfilment_runs_again(self):
+        reference = self.intent('single')
+        intent = self.db.ls_payment_intents.find_one({'reference': reference})
+        transaction = self.transaction(reference, 'single')
+        self.assertTrue(self.backend._fulfill_verified_vendor_payment(intent, transaction)['success'])
+        self.db.ls_vendor_packages.update_one(
+            {'purchase_reference': reference},
+            {'$unset': {'key_hash': '', 'key_encrypted': '', 'key_device_hash': '', 'key_bound_at': ''}})
+        self.assertTrue(self.backend._fulfill_verified_vendor_payment(intent, transaction)['success'])
+        package = self.db.ls_vendor_packages.find_one({'purchase_reference': reference})
+        self.assertTrue(vendor_access.looks_like_key(self.key_of(package)))
+        first_key = self.key_of(package)
+        self.assertTrue(self.backend._fulfill_verified_vendor_payment(intent, transaction)['success'])
+        self.assertEqual(self.key_of(self.db.ls_vendor_packages.find_one(
+            {'purchase_reference': reference})), first_key)             # never replaced
+
     # --- installer link: the website's own /laptopseal/download route (phones get a notice) ---
 
     SITE_DOWNLOAD = 'https://lightideastechnology.com.ng/laptopseal/download'
@@ -338,9 +490,9 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
     PHONE = {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile'}
 
     def _email_for_package(self):
-        package = {'plan_id': 'single', 'max_devices': 1, 'amount_kobo': 200000,
+        package, _ = self.keyed({'plan_id': 'single', 'max_devices': 1, 'amount_kobo': 200000,
                    'issued_at': dt.datetime(2026, 12, 2), 'expires_at': dt.datetime(2027, 1, 1),
-                   'purchase_reference': 'LSV_synthetic_reference_123'}
+                   'purchase_reference': 'LSV_synthetic_reference_123'})
         with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}),              patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
             self.assertTrue(self.backend._send_vendor_package_email(package, EMAIL))
         return sender.call_args.args[2], sender.call_args.args[3]   # html, text
@@ -354,7 +506,7 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         live = self.client.get('/laptopseal/version.json').json
         self.assertIn('version ' + live['version'], text)
         self.assertIn('unknown publisher', text)
-        self.assertNotIn('activation key', text.lower())
+        self.assertIn('YOUR ACTIVATION KEY', text)
 
     def test_the_linked_route_sends_desktops_to_the_installer_and_phones_to_a_notice(self):
         desktop = self.client.get('/laptopseal/download', headers=self.DESKTOP)

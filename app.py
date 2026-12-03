@@ -20,7 +20,8 @@ from owner_master_security import (
     valid_master_key, verify_master_key,
 )
 from laptopseal_vendor import VENDOR_PLANS, VendorLicenseError
-from laptopseal_vendor_auth import normalize_email as normalize_vendor_email
+import laptopseal_vendor_access as vendor_access
+from laptopseal_vendor_auth import normalize_email as normalize_vendor_email, _take_request_slot
 from laptopseal_vendor_payments import (
     PRODUCT_ID as VENDOR_PRODUCT_ID, issue_paid_vendor_package,
     require_vendor_payment_indexes,
@@ -1415,6 +1416,9 @@ def _vendor_payment_configuration_error():
         return 'Vendor payment configuration is unavailable.'
     if not app.secret_key:
         return 'Payment session is unavailable.'
+    if not vendor_access.access_is_configured():
+        # A buyer must never pay for a key we cannot issue or show again.
+        return 'Secure activation delivery is unavailable.'
     return None
 
 
@@ -1447,9 +1451,12 @@ def _verify_paystack_reference(reference):
 
 
 def _send_vendor_package_email(package, email):
-    """A purchase notice, never a license key. Test mode cannot send mail."""
+    """The purchase email: the activation key and how to use it. Test mode cannot send mail."""
     if os.environ.get('LAPTOPSEAL_TEST_MODE') == '1' or not BREVO_API_KEY:
         return False
+    key = vendor_access.reveal_key(package, vendor_access.cipher_from_env())
+    if not key:
+        return False        # never send a purchase email that is missing its key
     name = package['plan_id'].capitalize()
     price = '₦' + format(package['amount_kobo'] // 100, ',')
     purchased = package['issued_at'].strftime('%d %B %Y %H:%M UTC')
@@ -1459,26 +1466,43 @@ def _send_vendor_package_email(package, email):
     installer, version = 'https://lightideastechnology.com.ng/laptopseal/download', LAPTOPSEAL_LATEST_VERSION
     unsigned_note = ('Windows may show an "unknown publisher" screen because the installer '
                      'is not code-signed yet; choose More info, then Run anyway.')
-    steps = ('Install LaptopSeal on the laptop.', 'Open LaptopSeal.',
-             'Select Activate with QR Code.', 'Open the portal link on your phone.',
-             'Verify your email when requested.', 'Scan the laptop QR code.',
-             'Approve activation.')
-    text = (f'Your LaptopSeal {name} package supports {package["max_devices"]} laptops.\n'
-            f'Price paid: {price}\nPurchase date: {purchased}\nExpires: {expiry}\n'
-            f'Purchase reference: {package["purchase_reference"]}\n'
-            f'Verify your email at {portal}. Keep this link for future activations.\n'
-            f'Download LaptopSeal for Windows (version {version}): {installer}\n'
-            f'{unsigned_note}\n\n'
-            + '\n'.join(f'{number}. {step}' for number, step in enumerate(steps, 1)))
+    first_steps = ('Install LaptopSeal on the laptop.',
+                   'Open LaptopSeal and choose "Enter License Key".',
+                   'Paste the key above and click Activate License.')
+    more = package['max_devices'] > 1
+    more_steps = ('Open LaptopSeal.', 'Select Activate with QR Code.',
+                  'Open the portal link on your phone.', 'Verify your email when requested.',
+                  'Scan the laptop QR code.', 'Approve activation.')
+    nl = '\n'
+    text = (f'Your LaptopSeal {name} package supports {package["max_devices"]} laptops.{nl}'
+            f'Price paid: {price}{nl}Purchase date: {purchased}{nl}Expires: {expiry}{nl}'
+            f'Purchase reference: {package["purchase_reference"]}{nl}{nl}'
+            f'YOUR ACTIVATION KEY (copy it exactly):{nl}{key}{nl}'
+            f'It works until {expiry} and is tied to the first laptop that uses it.{nl}{nl}'
+            f'Download LaptopSeal for Windows (version {version}): {installer}{nl}{unsigned_note}{nl}{nl}'
+            f'First laptop:{nl}' + nl.join(f'{number}. {step}' for number, step in enumerate(first_steps, 1)))
     html = ('<p>Your LaptopSeal ' + html_escape(name) + ' package supports '
             + str(package['max_devices']) + ' laptops.</p><p>Price paid: '
             + html_escape(price) + '<br>Purchase date: ' + html_escape(purchased)
             + '<br>Expires: ' + html_escape(expiry) + '<br>Purchase reference: '
-            + html_escape(package['purchase_reference']) + '</p><p><a href="' + portal
-            + '">Open the vendor portal on your phone</a>. Keep this link for future activations; email verification may be required again.</p><p><a href="'
-            + html_escape(installer) + '">Download LaptopSeal for Windows (version '
-            + html_escape(version) + ')</a>. ' + html_escape(unsigned_note) + '</p><ol>'
-            + ''.join('<li>' + html_escape(step) + '</li>' for step in steps) + '</ol>')
+            + html_escape(package['purchase_reference']) + '</p>'
+            + '<p><strong>Your activation key</strong> (copy it exactly):</p>'
+            + '<p style="font-family:Consolas,Menlo,monospace;font-size:18px;letter-spacing:1px;'
+              'background:#f4f4f4;border:1px solid #ccc;border-radius:6px;padding:10px 14px;'
+              'display:inline-block;margin:0">' + html_escape(key) + '</p>'
+            + '<p>It works until ' + html_escape(expiry) + ' and is tied to the first laptop that uses it.</p>'
+            + '<p><a href="' + html_escape(installer) + '">Download LaptopSeal for Windows (version '
+            + html_escape(version) + ')</a>. ' + html_escape(unsigned_note) + '</p>'
+            + '<p><strong>First laptop</strong></p><ol>'
+            + ''.join('<li>' + html_escape(step) + '</li>' for step in first_steps) + '</ol>')
+    if more:
+        text += (f'{nl}{nl}More laptops (for now, through the vendor portal):{nl}'
+                 f'Verify your email at {portal}. Keep this link for future activations.{nl}'
+                 + nl.join(f'{number}. {step}' for number, step in enumerate(more_steps, 1)))
+        html += ('<p><strong>More laptops</strong> (for now, through the vendor portal): <a href="' + portal
+                 + '">open the vendor portal on your phone</a>. Keep this link for future activations; '
+                 'email verification may be required.</p><ol>'
+                 + ''.join('<li>' + html_escape(step) + '</li>' for step in more_steps) + '</ol>')
     try:
         return bool(send_brevo_email(email, 'Your LaptopSeal vendor package', html, text))
     except Exception:
@@ -1505,12 +1529,18 @@ def _deliver_vendor_package_email(db, package, email):
 
 def _fulfill_verified_vendor_payment(intent, transaction):
     db = get_db()
+    cipher = vendor_access.cipher_from_env()
     try:
-        package, created = issue_paid_vendor_package(db, intent, transaction)
+        package, created = issue_paid_vendor_package(
+            db, intent, transaction, extra_fields=vendor_access.new_key_fields(cipher))
     except VendorLicenseError:
         return {'success': False, 'error': 'Payment details could not be verified.', 'status': 400}
     except Exception:
         return {'success': False, 'error': 'Package issuance is unavailable. Retry verification.', 'status': 503}
+    try:
+        vendor_access.ensure_key(db, package, cipher)   # only acts on a package issued before keys existed
+    except Exception:
+        pass
     try:
         _deliver_vendor_package_email(db, package, intent['email'])
     except Exception:
@@ -1848,6 +1878,11 @@ def laptopseal_check_license():
     hardware_id = str(data.get('hardware_id') or '').strip()
     if not token:
         return jsonify({'valid': False, 'tier': 'free'})
+    if vendor_access.looks_like_key(token):
+        try:
+            return jsonify(vendor_access.key_license_status(get_db(), token, hardware_id))
+        except Exception:
+            return jsonify({'valid': False, 'tier': 'free'})
     lic = _find_laptopseal_license(token)
     if not lic:
         return jsonify({'valid': False, 'tier': 'free'})
@@ -2180,6 +2215,45 @@ def laptopseal_owner_activate(submitted_key=None, hardware_id=None, generic_erro
     return jsonify({'success': True, 'owner_token': device_token,
                     'days_left': OWNER_ACCESS_DAYS, 'expires_at': expires_at.isoformat()})
 
+# Tests inject a transaction runner (the in-memory database has no sessions); the real
+# database leaves this as None and uses a genuine MongoDB transaction.
+VENDOR_TRANSACTION_RUNNER = None
+
+VENDOR_KEY_MESSAGES = {
+    'invalid': 'Activation could not be completed. Check the key and try again.',
+    'expired': 'This key has expired.',
+    'revoked': 'This package is no longer active.',
+    'other_laptop': ('This key is already tied to another laptop. '
+                     'Use the link from your email to add more laptops.'),
+    'no_slots': 'This package has no laptop slots left.',
+}
+
+
+def _activate_vendor_key(key, hardware_id):
+    """A vendor package key typed into the desktop app's license box."""
+    db = get_db()
+    now = datetime.datetime.utcnow()
+    try:
+        # Guessing is hopeless (100-bit keys); these limits just keep the endpoint calm.
+        if not (_take_request_slot(db, 'vendor-key-ip:' + (request.remote_addr or 'unknown'),
+                                   30, datetime.timedelta(0), now)
+                and _take_request_slot(db, 'vendor-key-device:' + hardware_id,
+                                       12, datetime.timedelta(0), now)):
+            return jsonify({'success': False, 'error': 'Too many attempts. Try again later.'}), 429
+        result = vendor_access.redeem_key(db, key, hardware_id,
+                                          transaction_runner=VENDOR_TRANSACTION_RUNNER)
+    except vendor_access.KeyRefused as refused:
+        return jsonify({'success': False, 'error': VENDOR_KEY_MESSAGES[refused.reason]})
+    except Exception:
+        return jsonify({'success': False,
+                        'error': 'Activation is temporarily unavailable. Try again shortly.'}), 503
+    package = result['package']
+    return jsonify({'success': True, 'tier': package['plan_id'],
+                    'devices_used': package['allocated_count'],
+                    'max_devices': package['max_devices'],
+                    'message': 'License activated. Full access is available.'})
+
+
 @app.route('/laptopseal/activate_key', methods=['POST'])
 def laptopseal_activate_key():
     """Unified activation without exposing or trusting a client key type."""
@@ -2188,6 +2262,8 @@ def laptopseal_activate_key():
     hardware_id = str(data.get('hardware_id') or '').strip()
     if not key or not hardware_id or len(hardware_id) > 256:
         return jsonify({'success': False, 'error': 'Activation could not be completed.'}), 400
+    if vendor_access.looks_like_key(key):
+        return _activate_vendor_key(key, hardware_id)
     if _is_known_laptopseal_key(key):
         return laptopseal_bind_hardware(key, hardware_id, generic_errors=True)
     return laptopseal_owner_activate(key, hardware_id, generic_errors=True)
@@ -2354,7 +2430,9 @@ def laptopseal_vendor_confirmation():
         'laptopseal_vendor_confirmation.html', reference=reference,
         package=package, plan_id=intent['plan_id'], email=intent['email'],
         max_devices=VENDOR_PLANS[intent['plan_id']]['max_devices'],
-        installer_url=url_for('laptopseal_download'), installer_version=LAPTOPSEAL_LATEST_VERSION))
+        installer_url=url_for('laptopseal_download'), installer_version=LAPTOPSEAL_LATEST_VERSION,
+        activation_key=(vendor_access.reveal_key(package, vendor_access.cipher_from_env())
+                        if package else None)))
     response.headers['Cache-Control'] = 'no-store'
     return response
 
