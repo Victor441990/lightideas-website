@@ -25,8 +25,12 @@
       if (!window.PaystackPop || !window.LaptopSealVendorPaystackPublicKey)
         throw new Error('Paystack checkout is unavailable. Please try again later.');
       const email = document.getElementById('purchase-email').value.trim();
+      const emailConfirm = document.getElementById('purchase-email-confirm').value.trim();
       const planId = document.getElementById('vendor-plan').value;
-      const intent = await post('/laptopseal/vendor/initialize_payment', {email, plan_id: planId});
+      if (email.toLowerCase() !== emailConfirm.toLowerCase())
+        throw new Error('The two email addresses do not match. Please check them and type them again.');
+      const intent = await post('/laptopseal/vendor/initialize_payment',
+                                {email, email_confirm: emailConfirm, plan_id: planId});
       const handler = PaystackPop.setup({
         key: window.LaptopSealVendorPaystackPublicKey,
         email, amount: intent.amount, currency: intent.currency, ref: intent.reference,

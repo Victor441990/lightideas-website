@@ -24,6 +24,7 @@ test('v1 accepts the callback and opens only a mocked checkout', async () => {
     'purchase-notice': {textContent: '', classList: {toggle: () => {}}},
     'purchase-button': {disabled: false},
     'purchase-email': {value: 'synthetic@example.test'},
+    'purchase-email-confirm': {value: ' Synthetic@Example.TEST '},
     'vendor-plan': {value: 'single'},
   };
   const paystack = {
@@ -58,9 +59,41 @@ test('v1 accepts the callback and opens only a mocked checkout', async () => {
   assert.equal(options.amount, 200000);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, '/laptopseal/vendor/initialize_payment');
+  assert.equal(calls[0].body.email, 'synthetic@example.test');
+  assert.equal(calls[0].body.email_confirm, 'Synthetic@Example.TEST');
   options.callback({reference: 'LSV_synthetic_reference'});
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls[1].url, '/laptopseal/vendor/verify_payment');
   assert.equal(calls[1].body.reference, 'LSV_synthetic_reference');
   assert.deepEqual(locations, ['/laptopseal/vendor/confirmation']);
+});
+
+test('mismatched confirmation email stops before any request or checkout', async () => {
+  const calls = [];
+  const notice = {textContent: '', classList: {toggle: () => {}}};
+  let submit;
+  let opened = 0;
+  const button = {disabled: false};
+  const paystack = {setup() { return {openIframe() { opened += 1; }}; }};
+  const elements = {
+    'vendor-purchase-form': {addEventListener: (event, handler) => { submit = handler; }},
+    'purchase-notice': notice,
+    'purchase-button': button,
+    'purchase-email': {value: 'synthetic@example.test'},
+    'purchase-email-confirm': {value: 'synthetic@example.tset'},
+    'vendor-plan': {value: 'single'},
+  };
+  const context = {
+    document: {getElementById: id => elements[id]},
+    window: {PaystackPop: paystack, LaptopSealVendorPaystackPublicKey: 'pk_test_synthetic',
+             location: {assign: () => {}}},
+    PaystackPop: paystack,
+    fetch: async (url, request) => { calls.push(url); return {ok: true, json: async () => ({})}; },
+  };
+  vm.runInNewContext(source, context);
+  await submit({preventDefault() {}});
+  assert.equal(calls.length, 0);
+  assert.equal(opened, 0);
+  assert.match(notice.textContent, /do not match/);
+  assert.equal(button.disabled, false);      // the buyer can fix the typo and try again
 });

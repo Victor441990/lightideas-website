@@ -64,9 +64,11 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
             self.db[name].delete_many({})
         self.client = self.backend.app.test_client()
 
-    def intent(self, plan='single', email=EMAIL):
+    def intent(self, plan='single', email=EMAIL, email_confirm=None):
         result = self.client.post('/laptopseal/vendor/initialize_payment',
-                                  json={'email': email, 'plan_id': plan})
+                                  json={'email': email, 'plan_id': plan,
+                                        'email_confirm': email if email_confirm is None
+                                        else email_confirm})
         self.assertEqual(result.status_code, 200, result.json)
         self.assertEqual(result.json['amount'],
                          self.backend.VENDOR_PLANS[plan]['amount_kobo'])
@@ -210,7 +212,7 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
             self.assertIn(b'Vendor checkout is currently disabled', page.data)
             self.assertNotIn(b'js.paystack.co', page.data)
             self.assertEqual(self.client.post('/laptopseal/vendor/initialize_payment',
-                             json={'email': EMAIL, 'plan_id': 'single'}).status_code, 403)
+                             json={'email': EMAIL, 'email_confirm': EMAIL, 'plan_id': 'single'}).status_code, 403)
         enabled_page = self.client.get('/laptopseal/vendor/purchase')
         self.assertIn(b'js.paystack.co', enabled_page.data)
         self.assertIn(b'60,000', enabled_page.data)
@@ -219,14 +221,14 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         invalid = self.client.get('/laptopseal/vendor/purchase?plan=unknown')
         self.assertIn(b'value="single" selected', invalid.data)
         self.assertEqual(self.client.post('/laptopseal/vendor/initialize_payment',
-            json={'email': EMAIL, 'plan_id': 'single'},
+            json={'email': EMAIL, 'email_confirm': EMAIL, 'plan_id': 'single'},
             headers={'Origin': 'https://unrelated.example.test'}).status_code, 403)
         with patch.dict(os.environ, {'PAYSTACK_SECRET_KEY': 'sk_live_wrong'}):
             self.assertEqual(self.client.post('/laptopseal/vendor/initialize_payment',
-                             json={'email': EMAIL, 'plan_id': 'single'}).status_code, 503)
+                             json={'email': EMAIL, 'email_confirm': EMAIL, 'plan_id': 'single'}).status_code, 503)
         self.db.ls_vendor_packages.drop_index('vendor_purchase_unique')
         self.assertEqual(self.client.post('/laptopseal/vendor/initialize_payment',
-                         json={'email': EMAIL, 'plan_id': 'single'}).status_code, 503)
+                         json={'email': EMAIL, 'email_confirm': EMAIL, 'plan_id': 'single'}).status_code, 503)
         ensure_vendor_indexes(self.db)
         ref = self.intent()
         with patch.object(self.backend.requests, 'get') as paystack:
@@ -292,6 +294,42 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
             {'purchase_reference': reference})['delivery_status'], 'sent')
         self.assertEqual(self.db.ls_vendor_packages.count_documents(
             {'purchase_reference': reference}), 1)
+
+    # --- confirm-email: the address is typed twice and must match ---
+
+    def post_intent(self, **body):
+        return self.client.post('/laptopseal/vendor/initialize_payment', json=body)
+
+    def test_mismatched_confirmation_email_is_refused_and_creates_nothing(self):
+        result = self.post_intent(email=EMAIL, email_confirm='buyer@example.tset', plan_id='single')
+        self.assertEqual(result.status_code, 400)
+        self.assertIn('do not match', result.json['error'])
+        self.assertEqual(self.db.ls_payment_intents.count_documents({}), 0)
+
+    def test_missing_or_blank_confirmation_email_is_refused(self):
+        for body in ({'email': EMAIL, 'plan_id': 'single'},
+                     {'email': EMAIL, 'email_confirm': '', 'plan_id': 'single'},
+                     {'email': EMAIL, 'email_confirm': None, 'plan_id': 'single'},
+                     {'email': EMAIL, 'email_confirm': 12345, 'plan_id': 'single'}):
+            self.assertEqual(self.post_intent(**body).status_code, 400, body)
+        self.assertEqual(self.db.ls_payment_intents.count_documents({}), 0)
+
+    def test_confirmation_ignores_case_and_surrounding_spaces_like_the_main_field(self):
+        result = self.post_intent(email='  Buyer@Example.TEST ', email_confirm='buyer@example.test',
+                                  plan_id='basic')
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual(self.db.ls_payment_intents.find_one({})['email'], EMAIL)
+
+    def test_purchase_page_shows_a_confirm_email_box_and_the_script_checks_it(self):
+        page = self.client.get('/laptopseal/vendor/purchase').get_data(as_text=True)
+        self.assertIn('id="purchase-email-confirm"', page)
+        self.assertIn('Confirm email address', page)
+        self.assertIn('v2-confirm-email', page)           # new script version, so browsers re-fetch it
+        script = (Path(__file__).resolve().parents[1] / 'static' / 'js' /
+                  'laptopseal-vendor-purchase.js').read_text(encoding='utf-8')
+        self.assertIn("getElementById('purchase-email-confirm')", script)
+        self.assertIn('email_confirm: emailConfirm', script)
+        self.assertLess(script.index('do not match'), script.index('initialize_payment'))
 
     # --- installer link: the website's own /laptopseal/download route (phones get a notice) ---
 

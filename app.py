@@ -1535,6 +1535,10 @@ def vendor_initialize_payment():
     plan_id = data.get('plan_id')
     if not email or plan_id not in VENDOR_PLANS:
         return jsonify({'success': False, 'error': 'Choose a package and enter a valid email.'}), 400
+    # The activation details go to this address, so it must be typed twice and match.
+    if normalize_vendor_email(data.get('email_confirm')) != email:
+        return jsonify({'success': False,
+                        'error': 'The two email addresses do not match. Please check them and type them again.'}), 400
     try:
         require_vendor_payment_indexes(get_db())
     except Exception:

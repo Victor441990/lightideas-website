@@ -22,6 +22,9 @@
         </select>
         <label for="purchase-email">Email address</label>
         <input id="purchase-email" type="email" autocomplete="email" required maxlength="254">
+        <label for="purchase-email-confirm">Confirm email address</label>
+        <input id="purchase-email-confirm" type="email" autocomplete="off" required maxlength="254" aria-describedby="purchase-email-hint">
+        <p id="purchase-email-hint" style="margin:8px 0 0;font-size:.85rem">Type it again. Your activation details are sent to this address, so a typo would lock you out of your purchase.</p>
         <button id="purchase-button" type="submit" {% if not payments_enabled %}disabled{% endif %}>Continue to Paystack</button>
       </form>
       {% if not payments_enabled %}<p>Vendor checkout is currently disabled. No payment will be started.</p>{% endif %}
@@ -30,7 +33,7 @@
   </main>
   {% if payments_enabled %}
   <script src="https://js.paystack.co/v1/inline.js"></script>
-  <script src="{{ url_for('static', filename='js/laptopseal-vendor-purchase.js', v='v1-callback-20261121') }}" defer></script>
+  <script src="{{ url_for('static', filename='js/laptopseal-vendor-purchase.js', v='v2-confirm-email-20261204') }}" defer></script>
   <script>window.LaptopSealVendorPaystackPublicKey = {{ paystack_public_key | tojson }};</script>
   {% endif %}
 </body>
