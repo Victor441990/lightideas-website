@@ -48,7 +48,7 @@ ADMIN_WRITE_ENDPOINTS = {
     'delete_announcement', 'send_bulk_email', 'laptopcare_add_manual',
     'laptopcare_mark_used', 'admin_logout', 'biztrack_export',
     'revoke_laptopseal_license', 'owner_master_key_admin',
-    'revoke_owner_master_key',
+    'revoke_owner_master_key', 'vendor_unbind_device',
 }
 
 
@@ -2420,6 +2420,49 @@ def laptopseal_vendor_purchase():
         paystack_public_key=os.environ.get('PAYSTACK_PUBLIC_KEY', '') if enabled else ''))
     response.headers['Cache-Control'] = 'no-store'
     return response
+
+
+@app.route('/api/laptopseal/vendor-packages')
+def vendor_packages_admin():
+    """OWNER-ONLY lookup of vendor packages by buyer email, purchase reference or package id."""
+    if not session.get('admin_logged_in'):
+        return jsonify({'success': False, 'error': 'Unauthorized'}), 401
+    query = str(request.args.get('q') or '').strip()[:254]
+    db = get_db()
+    packages = []
+    if query:
+        email = normalize_vendor_email(query)
+        if email:
+            identity = db.ls_vendor_identities.find_one({'email': email})
+            if identity:
+                packages = list(db.ls_vendor_packages.find(
+                    {'vendor_id': identity['_id']}).sort('issued_at', -1).limit(20))
+        else:
+            packages = list(db.ls_vendor_packages.find(
+                {'$or': [{'_id': query}, {'purchase_reference': query}]}).limit(5))
+    response = jsonify({'packages': [vendor_access.admin_package_view(db, p) for p in packages]})
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.route('/api/laptopseal/vendor-packages/unbind', methods=['POST'])
+def vendor_unbind_device():
+    """OWNER-ONLY: give one laptop's slot back. Needs the admin session, the admin password
+    again and the admin security token. There is no customer-facing way to reach this."""
+    if not session.get('admin_logged_in'):
+        return jsonify({'success': False, 'error': 'Unauthorized'}), 401
+    data = request.get_json(silent=True) or {}
+    if not _admin_json_mutation_authenticated(data):
+        return jsonify({'success': False, 'error': 'Administrator re-authentication failed.'}), 403
+    try:
+        result = vendor_access.unbind_allocation(
+            get_db(), str(data.get('package_id') or ''), str(data.get('allocation_id') or ''),
+            transaction_runner=VENDOR_TRANSACTION_RUNNER)
+    except vendor_access.UnbindError:
+        return jsonify({'success': False, 'error': 'Package or laptop not found.'}), 404
+    except Exception:
+        return jsonify({'success': False, 'error': 'Unbinding is temporarily unavailable.'}), 503
+    return jsonify({'success': True, **result})
 
 
 def _activation_link_for(package):

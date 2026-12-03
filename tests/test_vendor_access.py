@@ -293,5 +293,132 @@ class LicenseCheckTests(AccessBase):
         self.assertEqual(self.check(access.generate_key(), LAPTOP_A), {'valid': False, 'tier': 'free'})
 
 
+class UnbindTests(AccessBase):
+    """Owner-only: giving one laptop's slot back."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.ls_vendor_identities.insert_one({'_id': 'vendor-1', 'email': 'buyer@example.test',
+                                                 'verified_at': NOW, 'created_at': NOW})
+
+    def activate_by_qr(self, package, laptop):
+        from laptopseal_vendor import approve_challenge, create_challenge
+        challenge = create_challenge(self.db, laptop, now=NOW)
+        approve_challenge(self.db, challenge['challenge_id'], challenge['qr_secret'], 'vendor-1',
+                          package['_id'], now=NOW, transaction_runner=RUN_INLINE)
+        return challenge
+
+    def allocation_for(self, package, laptop):
+        from laptopseal_vendor import device_digest
+        return self.db.ls_vendor_allocations.find_one(
+            {'package_id': package['_id'], 'device_hash': device_digest(laptop)})
+
+    def unbind(self, package, allocation, **kwargs):
+        return access.unbind_allocation(self.db, package['_id'], allocation['_id'], now=NOW,
+                                        transaction_runner=RUN_INLINE, **kwargs)
+
+    def test_it_frees_the_slot_removes_the_laptop_and_writes_an_audit_line(self):
+        package, key = self.package(max_devices=3)
+        self.activate_by_qr(package, LAPTOP_A)
+        allocation = self.allocation_for(package, LAPTOP_A)
+        result = self.unbind(package, allocation)
+        self.assertEqual(result['remaining_slots'], 3)
+        self.assertFalse(result['key_released'])
+        self.assertEqual(self.fresh(package)['allocated_count'], 0)
+        self.assertIsNone(self.allocation_for(package, LAPTOP_A))
+        entry = self.db.ls_license_audit.find_one({'event': 'vendor_device_unbound'})
+        self.assertEqual(entry['package_id'], package['_id'])
+        self.assertEqual(len(entry['device_hint']), 10)
+        self.assertNotIn(allocation['device_hash'], repr(entry))        # only a short hint is recorded
+
+    def test_slot_numbers_stay_gap_free_so_the_next_activation_cannot_clash(self):
+        package, key = self.package(max_devices=3)
+        for laptop in (LAPTOP_A, LAPTOP_B, LAPTOP_C):
+            self.activate_by_qr(package, laptop)
+        first = self.allocation_for(package, LAPTOP_A)
+        self.assertEqual(first['slot'], 1)
+        self.unbind(package, first)                                      # the gap is slot 1
+        slots = sorted(a['slot'] for a in self.db.ls_vendor_allocations.find({'package_id': package['_id']}))
+        self.assertEqual(slots, [1, 2])
+        self.assertEqual(self.fresh(package)['allocated_count'], 2)
+        self.activate_by_qr(package, 'd' * 32)                           # a replacement laptop
+        slots = sorted(a['slot'] for a in self.db.ls_vendor_allocations.find({'package_id': package['_id']}))
+        self.assertEqual(slots, [1, 2, 3])
+        self.assertEqual(self.fresh(package)['allocated_count'], 3)
+
+    def test_unbinding_the_last_slot_needs_no_renumbering(self):
+        package, key = self.package(max_devices=3)
+        for laptop in (LAPTOP_A, LAPTOP_B):
+            self.activate_by_qr(package, laptop)
+        self.unbind(package, self.allocation_for(package, LAPTOP_B))
+        self.assertEqual([a['slot'] for a in self.db.ls_vendor_allocations.find({'package_id': package['_id']})], [1])
+
+    def test_unbinding_the_laptop_the_key_is_tied_to_releases_the_key(self):
+        package, key = self.package(max_devices=2)
+        self.redeem(key, LAPTOP_A)
+        self.assertTrue(access.key_license_status(self.db, key, LAPTOP_A, now=NOW)['valid'])
+        result = self.unbind(package, self.allocation_for(package, LAPTOP_A))
+        self.assertTrue(result['key_released'])
+        self.assertIsNone(self.fresh(package)['key_device_hash'])
+        self.assertFalse(access.key_license_status(self.db, key, LAPTOP_A, now=NOW)['valid'])   # old laptop is off
+        self.assertTrue(self.redeem(key, LAPTOP_B)['new_slot'])                                  # replacement works
+        self.assertEqual(self.fresh(package)['allocated_count'], 1)
+        with self.assertRaises(access.KeyRefused):
+            self.redeem(key, LAPTOP_A)                                  # the old fingerprint is now "another laptop"
+
+    def test_unbinding_a_different_laptop_leaves_the_key_tie_alone(self):
+        package, key = self.package(max_devices=3)
+        self.redeem(key, LAPTOP_A)
+        self.activate_by_qr(package, LAPTOP_B)
+        result = self.unbind(package, self.allocation_for(package, LAPTOP_B))
+        self.assertFalse(result['key_released'])
+        self.assertTrue(access.key_license_status(self.db, key, LAPTOP_A, now=NOW)['valid'])
+
+    def test_the_removed_laptops_signed_proof_fails_its_next_online_check(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from laptopseal_vendor import (VendorLicenseError, refresh_signed_entitlement,
+                                       signed_entitlement)
+        package, key = self.package(max_devices=2)
+        challenge = self.activate_by_qr(package, LAPTOP_A)
+        signer = Ed25519PrivateKey.generate()
+        proof = signed_entitlement(self.db, challenge['challenge_id'], challenge['poll_secret'], signer, now=NOW)
+        self.assertTrue(refresh_signed_entitlement(self.db, proof, LAPTOP_A, signer, now=NOW))
+        self.unbind(package, self.allocation_for(package, LAPTOP_A))
+        with self.assertRaises(VendorLicenseError):
+            refresh_signed_entitlement(self.db, proof, LAPTOP_A, signer, now=NOW)
+
+    def test_unknown_or_mismatched_ids_change_nothing_and_a_second_unbind_is_refused(self):
+        package, key = self.package(max_devices=2)
+        other, _ = self.package(max_devices=2)
+        self.activate_by_qr(package, LAPTOP_A)
+        allocation = self.allocation_for(package, LAPTOP_A)
+        for package_id, allocation_id in (('nope', allocation['_id']), (package['_id'], 'nope'),
+                                          (other['_id'], allocation['_id'])):
+            with self.assertRaises(access.UnbindError):
+                access.unbind_allocation(self.db, package_id, allocation_id, now=NOW,
+                                         transaction_runner=RUN_INLINE)
+        self.assertEqual(self.fresh(package)['allocated_count'], 1)
+        self.unbind(package, allocation)
+        with self.assertRaises(access.UnbindError):
+            self.unbind(package, allocation)
+        self.assertEqual(self.fresh(package)['allocated_count'], 0)       # never goes negative
+        self.assertEqual(self.db.ls_license_audit.count_documents({'event': 'vendor_device_unbound'}), 1)
+
+    def test_the_owner_view_never_shows_the_key_the_link_or_a_full_fingerprint(self):
+        package, key = self.package(max_devices=2)
+        self.redeem(key, LAPTOP_A)
+        view = access.admin_package_view(self.db, self.fresh(package))
+        text = repr(view)
+        full = self.allocation_for(package, LAPTOP_A)['device_hash']
+        for secret in (key, access.canonical_key(key), self.fresh(package)['key_hash'],
+                       self.fresh(package)['key_encrypted'], full):
+            self.assertNotIn(secret, text)
+        self.assertEqual(view['allocations'][0]['device_hint'], full[:10])
+        self.assertEqual(view['key_tied_to'], full[:10])
+        self.assertTrue(view['has_key'])
+        self.assertEqual(view['email'], 'buyer@example.test')
+        self.assertEqual((view['allocated_count'], view['max_devices']), (1, 2))
+
+
 if __name__ == '__main__':
     unittest.main()

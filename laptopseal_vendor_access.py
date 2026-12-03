@@ -327,3 +327,72 @@ def package_for_link(db, token, *, now=None, **opts):
     except KeyRefused:
         return None
     return package
+
+
+# --- admin: unbind a laptop ------------------------------------------------------
+
+class UnbindError(Exception):
+    """The package or the laptop's slot was not found."""
+
+
+def unbind_allocation(db, package_id, allocation_id, *, now=None, transaction_runner=None):
+    """OWNER-ONLY. Give one laptop's slot back so that laptop (or a replacement) can activate again.
+
+    Used by hand from the admin dashboard when, for example, a laptop's hardware fingerprint
+    changed. It removes that laptop's slot, frees one slot in the package, and if the package
+    key was tied to that laptop it unties the key too. The removed laptop stops working at its
+    next online check. Slot numbers are kept tidy (no gaps) so the next activation cannot clash.
+    Customers can never call this.
+    """
+    now = _stored(now or utcnow())
+
+    def work(session):
+        opts = {'session': session} if session is not None else {}
+        package = db.ls_vendor_packages.find_one({'_id': package_id}, **opts)
+        allocation = db.ls_vendor_allocations.find_one(
+            {'_id': allocation_id, 'package_id': package_id}, **opts)
+        if not package or not allocation:
+            raise UnbindError('not_found')
+        highest = package['allocated_count']
+        db.ls_vendor_allocations.delete_one({'_id': allocation_id}, **opts)
+        if allocation['slot'] < highest:
+            last = db.ls_vendor_allocations.find_one(
+                {'package_id': package_id, 'slot': highest}, **opts)
+            if last:                       # move the highest slot into the gap
+                db.ls_vendor_allocations.update_one(
+                    {'_id': last['_id']}, {'$set': {'slot': allocation['slot']}}, **opts)
+        db.ls_vendor_packages.update_one(
+            {'_id': package_id, 'allocated_count': {'$gt': 0}}, {'$inc': {'allocated_count': -1}}, **opts)
+        key_released = package.get('key_device_hash') == allocation['device_hash']
+        if key_released:
+            db.ls_vendor_packages.update_one(
+                {'_id': package_id}, {'$set': {'key_device_hash': None, 'key_bound_at': None}}, **opts)
+        db.ls_license_audit.insert_one({
+            'event': 'vendor_device_unbound', 'package_id': package_id,
+            'allocation_id': allocation_id, 'slot': allocation['slot'],
+            'device_hint': allocation['device_hash'][:10], 'key_released': key_released,
+            'created_at': now, 'actor': 'authenticated_admin'}, **opts)
+        return {'slot': allocation['slot'], 'device_hint': allocation['device_hash'][:10],
+                'key_released': key_released,
+                'remaining_slots': package['max_devices'] - (highest - 1)}
+
+    return _in_transaction(db, work, transaction_runner)
+
+
+def admin_package_view(db, package):
+    """What the owner sees about a package. Never the key, the link or any secret."""
+    identity = db.ls_vendor_identities.find_one({'_id': package['vendor_id']}) or {}
+    allocations = db.ls_vendor_allocations.find({'package_id': package['_id']}).sort('slot', 1)
+    bound = package.get('key_device_hash')
+    return {
+        'id': package['_id'], 'email': identity.get('email', ''), 'plan_id': package['plan_id'],
+        'status': package.get('status'), 'environment': package.get('environment'),
+        'source': package.get('source'), 'purchase_reference': package.get('purchase_reference', ''),
+        'issued_at': package['issued_at'].isoformat() + 'Z',
+        'expires_at': package['expires_at'].isoformat() + 'Z',
+        'max_devices': package['max_devices'], 'allocated_count': package['allocated_count'],
+        'has_key': bool(package.get('key_hash')), 'key_tied_to': bound[:10] if bound else None,
+        'has_link': bool(package.get('link_hash')),
+        'allocations': [{'id': a['_id'], 'slot': a['slot'], 'device_hint': a['device_hash'][:10],
+                         'allocated_at': a['allocated_at'].isoformat() + 'Z',
+                         'via': a.get('via', 'qr')} for a in allocations]}

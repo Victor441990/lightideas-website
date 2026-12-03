@@ -87,6 +87,16 @@
     <p id="ownerMessage" role="status"></p>
 </div>
 
+<div class="panel owner-control">
+    <div class="panel-title">Vendor Packages: unbind a laptop</div>
+    <p>Look up a package by the buyer's email, the Paystack purchase reference or the package id. To give a laptop's slot back (for example after its hardware fingerprint changed), use <b>Unbind</b>. The laptop stops working at its next online check, the slot becomes free, and a key tied to that laptop is released so the same key (or a QR scan) can activate the replacement. Keys and links are never shown here.</p>
+    <input id="vpQuery" type="text" autocomplete="off" spellcheck="false" placeholder="Buyer email, purchase reference or package id">
+    <button type="button" onclick="findVendorPackages()">Find packages</button>
+    <input id="vpAdminPassword" type="password" autocomplete="current-password" placeholder="Admin password (needed to unbind)">
+    <p id="vpMessage" role="status"></p>
+    <div id="vpResults"></div>
+</div>
+
 <div class="panel">
     <div class="panel-title">All Licenses</div>
     <div id="tableWrap">
@@ -130,6 +140,69 @@ async function setOwnerKey() {
     }
 }
 
+function vpSay(text) { document.getElementById('vpMessage').textContent = text; }
+function vpLine(parent, text, tag) {
+    const node = document.createElement(tag || 'div');
+    node.textContent = text;
+    parent.appendChild(node);
+    return node;
+}
+async function findVendorPackages() {
+    const query = document.getElementById('vpQuery').value.trim();
+    const box = document.getElementById('vpResults');
+    box.replaceChildren();
+    if (!query) { vpSay('Type a buyer email, purchase reference or package id.'); return; }
+    try {
+        const res = await fetch('/api/laptopseal/vendor-packages?q=' + encodeURIComponent(query), {cache: 'no-store'});
+        const data = await res.json();
+        if (!res.ok) { vpSay(data.error || 'Could not search.'); return; }
+        vpSay(data.packages.length ? data.packages.length + ' package(s) found.' : 'No package found.');
+        for (const p of data.packages) renderVendorPackage(box, p);
+    } catch (_) { vpSay('Connection failed. Try again.'); }
+}
+function renderVendorPackage(box, p) {
+    const card = document.createElement('div');
+    card.style.cssText = 'border:1px solid #333;border-radius:10px;padding:14px;margin:12px 0;';
+    vpLine(card, p.plan_id.toUpperCase() + ' | ' + p.status + ' | ' + p.environment + ' | ' + p.email).style.fontWeight = '700';
+    vpLine(card, 'Expires ' + new Date(p.expires_at).toLocaleString() + ' | slots used ' + p.allocated_count + ' of ' + p.max_devices
+        + (p.purchase_reference ? ' | ref ' + p.purchase_reference : '') + ' | package ' + p.id.slice(0, 8));
+    vpLine(card, 'Key: ' + (p.has_key ? (p.key_tied_to ? 'tied to laptop ' + p.key_tied_to + '...' : 'not used yet') : 'none')
+        + ' | Link: ' + (p.has_link ? 'yes' : 'none'));
+    if (!p.allocations.length) vpLine(card, 'No laptops activated yet.');
+    for (const a of p.allocations) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;gap:12px;align-items:center;margin-top:8px;flex-wrap:wrap;';
+        vpLine(row, 'Slot ' + a.slot + ' | laptop ' + a.device_hint + '... | via ' + a.via + ' | ' + new Date(a.allocated_at).toLocaleString(), 'span');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'revoke';
+        button.textContent = 'Unbind';
+        button.addEventListener('click', () => unbindVendorDevice(p, a));
+        row.appendChild(button);
+        card.appendChild(row);
+    }
+    box.appendChild(card);
+}
+async function unbindVendorDevice(p, a) {
+    const password = document.getElementById('vpAdminPassword').value;
+    if (!password) { vpSay('Enter your admin password first.'); return; }
+    if (!window.confirm('Unbind laptop ' + a.device_hint + '... (slot ' + a.slot + ') from this ' + p.plan_id + ' package? That laptop will stop working.')) return;
+    try {
+        const res = await fetch('/api/laptopseal/vendor-packages/unbind', {
+            method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': adminCsrfToken},
+            body: JSON.stringify({package_id: p.id, allocation_id: a.id, admin_password: password})
+        });
+        const data = await res.json();
+        const outcome = data.success ? ('Unbound. ' + data.remaining_slots + ' slot(s) free now.'
+            + (data.key_released ? ' The key is free to use on a new laptop.' : '')) : (data.error || 'Could not unbind.');
+        if (data.success) await findVendorPackages();      // refresh the list first, then say what happened
+        vpSay(outcome);
+    } catch (_) {
+        vpSay('Connection failed. Try again.');
+    } finally {
+        document.getElementById('vpAdminPassword').value = '';
+    }
+}
 async function revokeOwnerKey() {
     const password = document.getElementById('ownerAdminPassword').value;
     const message = document.getElementById('ownerMessage');

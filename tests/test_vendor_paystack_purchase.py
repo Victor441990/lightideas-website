@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import mongomock
+from werkzeug.security import generate_password_hash
 from cryptography.fernet import Fernet
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -646,6 +647,120 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
             answer = self.resend(EMAIL)
         self.assertEqual(answer.status_code, 202)
         self.assertEqual(list(answer.json), ['message'])
+
+    # --- owner-only: look up packages and unbind a laptop ---
+
+    ADMIN_CSRF = 'synthetic-admin-csrf'
+
+    def as_admin(self):
+        with self.client.session_transaction() as session:
+            session['admin_logged_in'] = True
+            session['csrf_token'] = self.ADMIN_CSRF
+
+    def admin_password(self):
+        return patch.object(self.backend, 'ADMIN_PASSWORD_HASH',
+                            generate_password_hash('synthetic-admin-password'))
+
+    def unbind(self, package_id, allocation_id, password='synthetic-admin-password', csrf=True):
+        headers = {'X-CSRF-Token': self.ADMIN_CSRF} if csrf else {}
+        with patch.object(self.backend, 'VENDOR_TRANSACTION_RUNNER', lambda callback: callback(None)):
+            return self.client.post('/api/laptopseal/vendor-packages/unbind', headers=headers, json={
+                'package_id': package_id, 'allocation_id': allocation_id, 'admin_password': password})
+
+    def test_the_owner_tools_need_the_admin_login_and_customers_cannot_reach_them(self):
+        package = self.paid_package('basic')
+        self.assertTrue(self.activate(self.key_of(package), self.HARDWARE_A).json['success'])
+        allocation = self.db.ls_vendor_allocations.find_one({'package_id': package['_id']})
+        self.assertEqual(self.client.get('/api/laptopseal/vendor-packages?q=' + EMAIL).status_code, 401)
+        self.assertEqual(self.unbind(package['_id'], allocation['_id']).status_code, 401)
+        # Holding the buyer's own link session or key gives no admin access either.
+        token = self.link_of(package)
+        self.client.post('/api/laptopseal/vendor/link/exchange', json={'token': token})
+        self.assertEqual(self.client.get('/api/laptopseal/vendor-packages?q=' + EMAIL).status_code, 401)
+        self.assertEqual(self.unbind(package['_id'], allocation['_id']).status_code, 401)
+        self.assertEqual(self.db.ls_vendor_allocations.count_documents({}), 1)
+
+    def test_unbind_also_needs_the_security_token_and_the_admin_password_again(self):
+        package = self.paid_package('basic')
+        self.activate(self.key_of(package), self.HARDWARE_A)
+        allocation = self.db.ls_vendor_allocations.find_one({'package_id': package['_id']})
+        self.as_admin()
+        with self.admin_password():
+            self.assertEqual(self.unbind(package['_id'], allocation['_id'], csrf=False).status_code, 400)
+            self.assertEqual(self.unbind(package['_id'], allocation['_id'], password='wrong').status_code, 403)
+            self.assertEqual(self.unbind(package['_id'], allocation['_id'], password='').status_code, 403)
+            cross = self.client.post('/api/laptopseal/vendor-packages/unbind',
+                                     headers={'X-CSRF-Token': self.ADMIN_CSRF, 'Sec-Fetch-Site': 'cross-site'},
+                                     json={'package_id': package['_id'], 'allocation_id': allocation['_id'],
+                                           'admin_password': 'synthetic-admin-password'})
+            self.assertEqual(cross.status_code, 403)
+        self.assertEqual(self.db.ls_vendor_allocations.count_documents({}), 1)    # nothing was removed
+
+    def test_the_lookup_finds_by_email_reference_or_id_and_shows_no_secrets(self):
+        package = self.paid_package('basic')
+        key = self.key_of(package)
+        token = self.link_of(package)
+        self.activate(key, self.HARDWARE_A)
+        self.as_admin()
+        by_email = self.client.get('/api/laptopseal/vendor-packages?q=' + EMAIL.upper() + '%20')
+        by_reference = self.client.get('/api/laptopseal/vendor-packages?q=' + package['purchase_reference'])
+        by_id = self.client.get('/api/laptopseal/vendor-packages?q=' + package['_id'])
+        for found in (by_email, by_reference, by_id):
+            self.assertEqual(found.status_code, 200)
+            self.assertEqual([p['id'] for p in found.json['packages']], [package['_id']])
+            self.assertEqual(found.headers['Cache-Control'], 'no-store')
+            text = found.get_data(as_text=True)
+            for secret in (key, vendor_access.canonical_key(key), token, package['key_hash'],
+                           package['link_hash'], package['key_encrypted'], package['link_encrypted']):
+                self.assertNotIn(secret, text)
+        shown = by_email.json['packages'][0]
+        self.assertEqual((shown['email'], shown['plan_id'], shown['allocated_count'], shown['max_devices']),
+                         (EMAIL, 'basic', 1, 5))
+        self.assertEqual(len(shown['allocations'][0]['device_hint']), 10)
+        self.assertEqual(shown['allocations'][0]['via'], 'key')
+        self.assertTrue(shown['has_key'] and shown['has_link'])
+        for nothing in ('', 'unknown@example.test', 'LSV_not_a_reference'):
+            self.assertEqual(self.client.get('/api/laptopseal/vendor-packages?q=' + nothing).json,
+                             {'packages': []})
+
+    def test_unbinding_a_laptop_switches_it_off_frees_its_slot_and_lets_a_replacement_use_the_key(self):
+        package = self.paid_package('basic')
+        key = self.key_of(package)
+        self.assertTrue(self.activate(key, self.HARDWARE_A).json['success'])
+        self.assertTrue(self.license_check(key, self.HARDWARE_A)['valid'])
+        self.assertFalse(self.activate(key, self.HARDWARE_B).json['success'])        # tied to laptop A
+        allocation = self.db.ls_vendor_allocations.find_one({'package_id': package['_id']})
+        self.as_admin()
+        with self.admin_password():
+            done = self.unbind(package['_id'], allocation['_id'])
+        self.assertEqual(done.status_code, 200, done.json)
+        self.assertTrue(done.json['success'])
+        self.assertTrue(done.json['key_released'])
+        self.assertEqual(done.json['remaining_slots'], 5)
+        self.assertFalse(self.license_check(key, self.HARDWARE_A)['valid'])            # old laptop is off
+        replacement = self.activate(key, self.HARDWARE_B)
+        self.assertTrue(replacement.json['success'])
+        self.assertEqual(replacement.json['devices_used'], 1)
+        self.assertEqual(self.db.ls_license_audit.count_documents({'event': 'vendor_device_unbound'}), 1)
+        entry = self.db.ls_license_audit.find_one({'event': 'vendor_device_unbound'})
+        self.assertNotIn('synthetic-admin-password', repr(entry))
+        self.assertNotIn(key, repr(entry))
+
+    def test_unbinding_something_that_does_not_exist_is_a_clear_not_found(self):
+        package = self.paid_package('basic')
+        self.as_admin()
+        with self.admin_password():
+            self.assertEqual(self.unbind(package['_id'], 'no-such-slot').status_code, 404)
+            self.assertEqual(self.unbind('no-such-package', 'no-such-slot').status_code, 404)
+
+    def test_the_admin_page_has_the_panel_and_only_ever_uses_text_not_html(self):
+        self.as_admin()
+        page = self.client.get('/victor-admin/laptopseal').get_data(as_text=True)
+        self.assertIn('Vendor Packages: unbind a laptop', page)
+        self.assertIn("/api/laptopseal/vendor-packages/unbind", page)
+        self.assertIn("'X-CSRF-Token': adminCsrfToken", page)
+        block = page[page.index('function vpSay'):page.index('async function revokeOwnerKey')]
+        self.assertNotIn('innerHTML', block)                    # customer data is shown as text only
 
     # --- installer link: the website's own /laptopseal/download route (phones get a notice) ---
 
