@@ -11,7 +11,7 @@
   <main>
     <section class="panel">
       <h1>Choose your vendor package</h1>
-      <p>Each purchase provides a separate 30-day package. After payment you get an activation key, on screen and by email. Paste it into LaptopSeal to activate your first laptop.</p>
+      <p>Each purchase provides a separate 30-day package. After payment you get an activation key for your first laptop and a link for any other laptops, on screen and by email.</p>
       <div id="purchase-notice" class="notice" role="status" aria-live="polite"></div>
       <form id="vendor-purchase-form">
         <label for="vendor-plan">Package</label>
@@ -28,7 +28,7 @@
         <button id="purchase-button" type="submit" {% if not payments_enabled %}disabled{% endif %}>Continue to Paystack</button>
       </form>
       {% if not payments_enabled %}<p>Vendor checkout is currently disabled. No payment will be started.</p>{% endif %}
-      <p><a href="/laptopseal/vendor">Already purchased? Verify your email to view your packages.</a></p>
+      <p><a href="/laptopseal">Already purchased? Get your key and link emailed again.</a></p>
     </section>
   </main>
   {% if payments_enabled %}

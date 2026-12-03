@@ -1450,61 +1450,68 @@ def _verify_paystack_reference(reference):
     return verification.get('data') if verification.get('status') else None
 
 
-def _send_vendor_package_email(package, email):
-    """The purchase email: the activation key and how to use it. Test mode cannot send mail."""
+def _send_vendor_package_email(package, email, *, resent=False):
+    """The purchase email: the activation key (first laptop) and the link (every other laptop).
+
+    Never sends an email that is missing either one. Test mode cannot send mail.
+    """
     if os.environ.get('LAPTOPSEAL_TEST_MODE') == '1' or not BREVO_API_KEY:
         return False
-    key = vendor_access.reveal_key(package, vendor_access.cipher_from_env())
-    if not key:
-        return False        # never send a purchase email that is missing its key
+    cipher = vendor_access.cipher_from_env()
+    key = vendor_access.reveal_key(package, cipher)
+    token = vendor_access.reveal_link_token(package, cipher)
+    if not key or not token:
+        return False
+    site = 'https://lightideastechnology.com.ng'
+    link = vendor_access.link_url(token, site)
     name = package['plan_id'].capitalize()
-    price = '₦' + format(package['amount_kobo'] // 100, ',')
-    purchased = package['issued_at'].strftime('%d %B %Y %H:%M UTC')
+    count = package['max_devices']
+    laptops = str(count) + (' laptop' if count == 1 else ' laptops')
     expiry = package['expires_at'].strftime('%d %B %Y %H:%M UTC')
-    portal = 'https://lightideastechnology.com.ng/laptopseal/vendor'
+    details = []
+    if package.get('amount_kobo'):
+        details.append('Price paid: ₦' + format(package['amount_kobo'] // 100, ','))
+    if package.get('issued_at'):
+        details.append('Purchase date: ' + package['issued_at'].strftime('%d %B %Y %H:%M UTC'))
+    details.append('Expires: ' + expiry)
+    if package.get('purchase_reference'):
+        details.append('Purchase reference: ' + package['purchase_reference'])
     # The website's own download route: it sends desktops to the installer and shows phones a notice.
-    installer, version = 'https://lightideastechnology.com.ng/laptopseal/download', LAPTOPSEAL_LATEST_VERSION
+    installer, version = site + '/laptopseal/download', LAPTOPSEAL_LATEST_VERSION
     unsigned_note = ('Windows may show an "unknown publisher" screen because the installer '
                      'is not code-signed yet; choose More info, then Run anyway.')
-    first_steps = ('Install LaptopSeal on the laptop.',
-                   'Open LaptopSeal and choose "Enter License Key".',
-                   'Paste the key above and click Activate License.')
-    more = package['max_devices'] > 1
-    more_steps = ('Open LaptopSeal.', 'Select Activate with QR Code.',
-                  'Open the portal link on your phone.', 'Verify your email when requested.',
-                  'Scan the laptop QR code.', 'Approve activation.')
+    key_help = ('Open LaptopSeal on your first laptop, choose "Enter License Key", paste the key '
+                'and click Activate License. The key is tied to the first laptop that uses it.')
+    link_help = ('Open the link on your phone and tap Continue. Then, on each other laptop, open '
+                 'LaptopSeal, choose "Activate with QR Code", scan the QR with your phone and tap Approve.')
+    one_laptop = ('Your package covers one laptop, so you only need the key. '
+                  'Keep the link in case you ever need it.') if count == 1 else ''
+    warning = (f'Both work until {expiry} and only for this package. Anyone who has them can use '
+               f'your laptop slots, so please do not share them.')
     nl = '\n'
-    text = (f'Your LaptopSeal {name} package supports {package["max_devices"]} laptops.{nl}'
-            f'Price paid: {price}{nl}Purchase date: {purchased}{nl}Expires: {expiry}{nl}'
-            f'Purchase reference: {package["purchase_reference"]}{nl}{nl}'
-            f'YOUR ACTIVATION KEY (copy it exactly):{nl}{key}{nl}'
-            f'It works until {expiry} and is tied to the first laptop that uses it.{nl}{nl}'
-            f'Download LaptopSeal for Windows (version {version}): {installer}{nl}{unsigned_note}{nl}{nl}'
-            f'First laptop:{nl}' + nl.join(f'{number}. {step}' for number, step in enumerate(first_steps, 1)))
-    html = ('<p>Your LaptopSeal ' + html_escape(name) + ' package supports '
-            + str(package['max_devices']) + ' laptops.</p><p>Price paid: '
-            + html_escape(price) + '<br>Purchase date: ' + html_escape(purchased)
-            + '<br>Expires: ' + html_escape(expiry) + '<br>Purchase reference: '
-            + html_escape(package['purchase_reference']) + '</p>'
-            + '<p><strong>Your activation key</strong> (copy it exactly):</p>'
-            + '<p style="font-family:Consolas,Menlo,monospace;font-size:18px;letter-spacing:1px;'
-              'background:#f4f4f4;border:1px solid #ccc;border-radius:6px;padding:10px 14px;'
-              'display:inline-block;margin:0">' + html_escape(key) + '</p>'
-            + '<p>It works until ' + html_escape(expiry) + ' and is tied to the first laptop that uses it.</p>'
+    text = (f'Your LaptopSeal {name} package covers {laptops}.{nl}' + nl.join(details) + f'{nl}{nl}'
+            f'YOUR ACTIVATION KEY (first laptop). Copy it exactly:{nl}{key}{nl}{key_help}{nl}{nl}'
+            f'YOUR LINK (every other laptop). Copy it exactly:{nl}{link}{nl}{link_help}{nl}'
+            + (f'{one_laptop}{nl}' if one_laptop else '') + f'{nl}{warning}{nl}{nl}'
+            f'Download LaptopSeal for Windows (version {version}): {installer}{nl}{unsigned_note}')
+    box = ('font-family:Consolas,Menlo,monospace;font-size:16px;background:#f4f4f4;'
+           'border:1px solid #ccc;border-radius:6px;padding:10px 14px;display:block;'
+           'word-break:break-all;margin:0')
+    html = ('<p>Your LaptopSeal ' + html_escape(name) + ' package covers ' + html_escape(laptops) + '.</p><p>'
+            + '<br>'.join(html_escape(line) for line in details) + '</p>'
+            + '<p><strong>Your activation key</strong> (first laptop). Copy it exactly:</p>'
+            + '<p style="' + box + '">' + html_escape(key) + '</p>'
+            + '<p>' + html_escape(key_help) + '</p>'
+            + '<p><strong>Your link</strong> (every other laptop). Copy it exactly:</p>'
+            + '<p style="' + box + '"><a href="' + html_escape(link) + '">' + html_escape(link) + '</a></p>'
+            + '<p>' + html_escape(link_help) + '</p>'
+            + ('<p>' + html_escape(one_laptop) + '</p>' if one_laptop else '')
+            + '<p>' + html_escape(warning) + '</p>'
             + '<p><a href="' + html_escape(installer) + '">Download LaptopSeal for Windows (version '
-            + html_escape(version) + ')</a>. ' + html_escape(unsigned_note) + '</p>'
-            + '<p><strong>First laptop</strong></p><ol>'
-            + ''.join('<li>' + html_escape(step) + '</li>' for step in first_steps) + '</ol>')
-    if more:
-        text += (f'{nl}{nl}More laptops (for now, through the vendor portal):{nl}'
-                 f'Verify your email at {portal}. Keep this link for future activations.{nl}'
-                 + nl.join(f'{number}. {step}' for number, step in enumerate(more_steps, 1)))
-        html += ('<p><strong>More laptops</strong> (for now, through the vendor portal): <a href="' + portal
-                 + '">open the vendor portal on your phone</a>. Keep this link for future activations; '
-                 'email verification may be required.</p><ol>'
-                 + ''.join('<li>' + html_escape(step) + '</li>' for step in more_steps) + '</ol>')
+            + html_escape(version) + ')</a>. ' + html_escape(unsigned_note) + '</p>')
+    subject = 'Your LaptopSeal activation key and link' + (' (sent again)' if resent else '')
     try:
-        return bool(send_brevo_email(email, 'Your LaptopSeal vendor package', html, text))
+        return bool(send_brevo_email(email, subject, html, text))
     except Exception:
         return False
 
@@ -1532,13 +1539,13 @@ def _fulfill_verified_vendor_payment(intent, transaction):
     cipher = vendor_access.cipher_from_env()
     try:
         package, created = issue_paid_vendor_package(
-            db, intent, transaction, extra_fields=vendor_access.new_key_fields(cipher))
+            db, intent, transaction, extra_fields=vendor_access.new_access_fields(cipher))
     except VendorLicenseError:
         return {'success': False, 'error': 'Payment details could not be verified.', 'status': 400}
     except Exception:
         return {'success': False, 'error': 'Package issuance is unavailable. Retry verification.', 'status': 503}
     try:
-        vendor_access.ensure_key(db, package, cipher)   # only acts on a package issued before keys existed
+        vendor_access.ensure_access(db, package, cipher)   # only acts on a package issued before keys/links existed
     except Exception:
         pass
     try:
@@ -2415,6 +2422,62 @@ def laptopseal_vendor_purchase():
     return response
 
 
+def _activation_link_for(package):
+    """The full link for a package (the token sits after the '#'), or None."""
+    if not package:
+        return None
+    token = vendor_access.reveal_link_token(package, vendor_access.cipher_from_env())
+    return vendor_access.link_url(token, request.host_url) if token else None
+
+
+@app.route('/laptopseal/vendor/link')
+def laptopseal_vendor_link():
+    """Landing page for an activation link. It does nothing until the person presses Continue:
+    the token is in the address fragment, which is never sent here, and an email scanner that
+    merely fetches this page cannot use the link up."""
+    response = app.make_response(render_template('laptopseal_vendor_link.html'))
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    return response
+
+
+RESEND_MESSAGE = ('If a package exists for that email, we have sent its activation key and link '
+                  'to it again. Check your inbox and spam folder.')
+
+
+@app.route('/api/laptopseal/vendor/resend', methods=['POST'])
+def vendor_resend_access():
+    """Email the SAME key and link again. It never makes new ones for a package that has them,
+    never changes the 30-day window, and answers the same way for every address."""
+    if not request.is_json or not _same_origin_vendor_purchase():
+        return jsonify({'error': 'Invalid request.'}), 403
+    email = normalize_vendor_email((request.get_json(silent=True) or {}).get('email'))
+    if not email:
+        return jsonify({'error': 'Enter a valid email address.'}), 400
+    reply = (jsonify({'message': RESEND_MESSAGE}), 202)
+    try:
+        db = get_db()
+        now = datetime.datetime.utcnow()
+        if not (_take_request_slot(db, 'resend-ip:' + (request.remote_addr or 'unknown'),
+                                   10, datetime.timedelta(0), now)
+                and _take_request_slot(db, 'resend-email:' + email,
+                                       3, datetime.timedelta(seconds=60), now)):
+            return reply                      # throttled looks exactly like everything else
+        identity = db.ls_vendor_identities.find_one({'email': email})
+        if identity:
+            environment = 'test' if os.environ.get('LAPTOPSEAL_TEST_MODE') == '1' else 'production'
+            packages = list(db.ls_vendor_packages.find(
+                {'vendor_id': identity['_id'], 'status': 'active', 'environment': environment,
+                 'expires_at': {'$gt': now}}).sort('issued_at', -1).limit(3))
+            cipher = vendor_access.cipher_from_env()
+            for package in packages:
+                vendor_access.ensure_access(db, package, cipher)
+                _send_vendor_package_email(package, email, resent=True)
+    except Exception:
+        pass                                  # the caller is never told what happened inside
+    return reply
+
+
 @app.route('/laptopseal/vendor/confirmation')
 def laptopseal_vendor_confirmation():
     reference = session.get('laptopseal_vendor_payment_reference')
@@ -2432,7 +2495,8 @@ def laptopseal_vendor_confirmation():
         max_devices=VENDOR_PLANS[intent['plan_id']]['max_devices'],
         installer_url=url_for('laptopseal_download'), installer_version=LAPTOPSEAL_LATEST_VERSION,
         activation_key=(vendor_access.reveal_key(package, vendor_access.cipher_from_env())
-                        if package else None)))
+                        if package else None),
+        activation_link=_activation_link_for(package)))
     response.headers['Cache-Control'] = 'no-store'
     return response
 

@@ -70,6 +70,8 @@ def ensure_vendor_indexes(db):
                                         name='vendor_packages_by_expiry')
     db.ls_vendor_packages.create_index('key_hash', unique=True, sparse=True,
                                         name='vendor_key_unique')
+    db.ls_vendor_packages.create_index('link_hash', unique=True, sparse=True,
+                                        name='vendor_link_unique')
     db.ls_vendor_allocations.create_index([('package_id', 1), ('device_hash', 1)],
                                            unique=True, name='vendor_device_per_package_unique')
     db.ls_vendor_allocations.create_index([('package_id', 1), ('slot', 1)],

@@ -151,22 +151,25 @@ class PricingPageTests(unittest.TestCase):
 
     def test_two_doors_and_both_anchors_exist(self):
         html = self.page()
-        for text in ('ALREADY PAID?', 'Activate this laptop', 'NEW HERE?', 'Choose a package',
+        for text in ('ALREADY PAID?', 'Resend my access', 'NEW HERE?', 'Choose a package',
                      'See plans'):
             self.assertIn(text, html)
         self.assertIn('href="#plans"', html)
         self.assertIn('id="plans"', html)
         self.assertIn('id="pricing"', html)      # the LaptopSeal tool page still links to #pricing
 
-    def test_already_paid_box_never_looks_anything_up(self):
+    def test_already_paid_box_only_asks_the_server_to_email_the_same_access_again(self):
         html = self.page()
         tag = re.search(r'<input[^>]*id="paid-email"[^>]*>', html).group(0)
-        self.assertNotRegex(tag, r'\sname=')     # without a name the email is never submitted
+        self.assertNotRegex(tag, r'\sname=')     # without a name the email is never put in an address
         script = html[html.rindex('<script>'):]
-        for forbidden in ('fetch(', 'XMLHttpRequest', 'sendBeacon'):
+        self.assertEqual(re.findall(r"fetch\('([^']+)'", script), ['/api/laptopseal/vendor/resend'])
+        for forbidden in ('XMLHttpRequest', 'sendBeacon', 'location.href', '#email='):
             self.assertNotIn(forbidden, script)
-        self.assertIn("'/laptopseal/vendor#email=' + encodeURIComponent(value)", script)
-        self.assertEqual(self.client.get('/laptopseal/vendor').status_code, 200)
+        self.assertIn('We never say whether an email has a package', html)
+        self.assertIn('same activation key and link', html)
+        for old in ('sign-in code', 'secure portal'):
+            self.assertNotIn(old, html.lower(), old)
 
     def test_footer_note_is_readable_grey_not_near_black(self):
         html = self.page()

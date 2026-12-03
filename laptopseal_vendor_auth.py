@@ -129,7 +129,7 @@ def verify_email_code(db, email, code, *, now=None):
     return upsert_verified_vendor(db, email, now)
 
 
-def create_vendor_session(db, vendor_id, previous_token=None, *, now=None):
+def create_vendor_session(db, vendor_id, previous_token=None, *, now=None, package_scope=None):
     now = _stored(now or utcnow())
     if not db.ls_vendor_identities.find_one({'_id': vendor_id,
                                              'verified_at': {'$exists': True}}):
@@ -138,11 +138,12 @@ def create_vendor_session(db, vendor_id, previous_token=None, *, now=None):
         revoke_vendor_session(db, previous_token, now=now)
     token = secrets.token_urlsafe(32)
     csrf = secrets.token_urlsafe(32)
-    db.ls_vendor_sessions.insert_one({'_id': _hash('session:' + token),
-                                      'vendor_id': vendor_id,
-                                      'csrf_hash': _hash('csrf:' + csrf),
-                                      'created_at': now,
-                                      'expires_at': now + SESSION_LIFETIME})
+    record = {'_id': _hash('session:' + token), 'vendor_id': vendor_id,
+              'csrf_hash': _hash('csrf:' + csrf), 'created_at': now,
+              'expires_at': now + SESSION_LIFETIME}
+    if package_scope:
+        record['package_scope'] = package_scope        # a link session may touch ONE package only
+    db.ls_vendor_sessions.insert_one(record)
     return token, csrf
 
 

@@ -11,6 +11,16 @@
   <main>
     <div id="notice" class="notice" role="status" aria-live="polite"></div>
 
+    <section id="view-resend" class="panel" hidden>
+      <h1>Open your activation link</h1>
+      <p>To activate another laptop, open the link from your LaptopSeal email on your phone. Lost it? We can email your activation key and link again.</p>
+      <form id="resend-form"><label for="resend-email">Email you paid with</label>
+        <input id="resend-email" type="email" autocomplete="email" required maxlength="254">
+        <button type="submit">Email me my key and link again</button></form>
+      <p><a href="/laptopseal/vendor/purchase">Buy a package</a></p>
+    </section>
+
+    <!-- The sign-in code screens below are no longer reached by the normal flow; they stay in place, unused. -->
     <section id="view-email" class="panel" hidden>
       <h1>Sign in with your email</h1>
       <p>We’ll send a one-time code. Opening a scanner link alone never signs you in.</p>
@@ -63,7 +73,8 @@
       <h1>Activation approved</h1>
       <p>The laptop can now collect its signed activation. Return to LaptopSeal and wait for its confirmation.</p>
       <p id="confirmation-slots"></p>
-      <button id="done" type="button">View packages</button>
+      <button id="scan-another" type="button">Activate another laptop</button>
+      <button id="done" type="button" class="secondary">View packages</button>
     </section>
   </main>
   <script src="{{ url_for('static', filename='js/jsQR-1.4.0.js') }}" defer></script>

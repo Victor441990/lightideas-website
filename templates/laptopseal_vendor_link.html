@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Activate another laptop</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/laptopseal-vendor.css') }}">
+</head>
+<body>
+  <header><span class="mark">⬡</span><div><strong>LaptopSeal</strong><small>Activation link · Light Ideas Technology</small></div></header>
+  <main>
+    <div id="notice" class="notice" role="status" aria-live="polite"></div>
+    <section class="panel">
+      <h1>Activate another laptop</h1>
+      <p>This is the activation link for your LaptopSeal package. Press <strong>Continue</strong> to open the scanner on this phone.</p>
+      <p>Then, on the laptop you want to activate, open LaptopSeal, choose <strong>Activate with QR Code</strong>, scan the QR code with this phone and tap <strong>Approve</strong>.</p>
+      <button id="continue" type="button" disabled>Continue</button>
+      <p style="margin-top:20px"><a href="/laptopseal">Lost your link? Get your key and link emailed again.</a></p>
+    </section>
+  </main>
+  <script src="{{ url_for('static', filename='js/laptopseal-vendor-link.js') }}" defer></script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const api = '/api/laptopseal/vendor';
-  const views = ['email', 'code', 'dashboard', 'scanner', 'review', 'confirmation'];
+  const views = ['resend', 'email', 'code', 'dashboard', 'scanner', 'review', 'confirmation'];
   const byId = id => document.getElementById(id);
   let csrf = null;
   let email = '';
@@ -231,8 +231,20 @@
     finally { button.disabled = false; }
   });
   byId('done').addEventListener('click', () => dashboard().catch(e => notice(e.message, true)));
+  byId('scan-another').addEventListener('click', () => show('scanner'));
+  // "Email me my key and link again": the server answers the same way for every address.
+  byId('resend-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = event.submitter || byId('resend-form').querySelector('button');
+    button.disabled = true;
+    try {
+      const data = await call('/resend', 'POST', { email: byId('resend-email').value.trim() });
+      notice(data.message);
+    } catch (error) { notice(error.message, true); }
+    finally { setTimeout(() => { button.disabled = false; }, 5000); }
+  });
   byId('logout').addEventListener('click', async () => {
-    try { await call('/auth/logout', 'POST', {}, true); csrf = null; challenge = null; stopCamera(); show('email'); }
+    try { await call('/auth/logout', 'POST', {}, true); csrf = null; challenge = null; stopCamera(); show('resend'); }
     catch (error) { notice(error.message, true); }
   });
 
@@ -249,6 +261,14 @@
     history.replaceState(null, '', window.location.pathname + window.location.search);
   })();
 
-  call('/session').then(data => { csrf = data.csrf_token; return dashboard(); })
-    .catch(() => show('email'));
+  call('/session').then(async data => {
+    csrf = data.csrf_token;
+    if (data.scoped) {                      // opened from an activation link: one package, ready to scan
+      await loadPackages();
+      show('scanner');
+      notice('Ready to scan. Tap Open camera, then scan the QR code shown by LaptopSeal on the laptop.');
+      return;
+    }
+    return dashboard();
+  }).catch(() => show('resend'));
 })();

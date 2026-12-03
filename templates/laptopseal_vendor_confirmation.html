@@ -12,7 +12,7 @@
     <section class="panel">
       {% if package %}
       <h1>Payment confirmed</h1>
-      <p>Your package is ready. Your activation key is below, and we are also emailing it to {{ email }}.</p>
+      <p>Your package is ready. Your activation key and link are below, and we are also emailing them to {{ email }}.</p>
       {% if activation_key %}
       <p style="margin:0 0 8px"><strong>Your activation key</strong></p>
       <div class="summary" style="margin-bottom:12px">
@@ -20,6 +20,15 @@
         <button type="button" class="secondary" data-copy="activation-key" data-label="Copy key" style="margin:0;white-space:nowrap">Copy key</button>
       </div>
       <p>Open LaptopSeal on your first laptop, choose <strong>Enter License Key</strong>, paste the key and click <strong>Activate License</strong>. The key works until {{ package.expires_at.strftime('%d %B %Y') }}, and it ties itself to the first laptop that uses it.</p>
+      {% endif %}
+      {% if activation_link %}
+      <p style="margin:16px 0 8px"><strong>Your link for every other laptop</strong></p>
+      <div class="summary" style="margin-bottom:12px">
+        <code id="activation-link" style="font-family:Consolas,Menlo,monospace;font-size:.85rem;color:#f5c542;word-break:break-all">{{ activation_link }}</code>
+        <button type="button" class="secondary" data-copy="activation-link" data-label="Copy link" style="margin:0;white-space:nowrap">Copy link</button>
+      </div>
+      <p>Open the link on your phone and tap <strong>Continue</strong>. Then, on each extra laptop, choose <strong>Activate with QR Code</strong> in LaptopSeal, scan the QR with your phone and tap <strong>Approve</strong>.{% if max_devices == 1 %} Your package covers one laptop, so you only need the key; keep the link anyway.{% endif %}</p>
+      <p>Anyone who has the key or the link can use your laptop slots, so please do not share them.</p>
       {% endif %}
       {% else %}
       <h1>Payment not yet confirmed</h1>
@@ -36,7 +45,7 @@
       <p><strong>Get the app:</strong> <a href="{{ installer_url }}">Download LaptopSeal for Windows (version {{ installer_version }})</a></p>
       <p>Install it on the laptop you want to activate. Windows may show an "unknown publisher" screen because the installer is not code-signed yet; choose <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
       {% endif %}
-      <p><a href="/laptopseal/vendor">Open the secure vendor portal</a></p>
+      <p><a href="/laptopseal">Lost this page? Use "Already paid?" to have your key and link emailed again.</a></p>
     </section>
   </main>
   {% if activation_key %}<script src="{{ url_for('static', filename='js/laptopseal-copy.js') }}" defer></script>{% endif %}

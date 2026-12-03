@@ -1,4 +1,4 @@
-"""Activation KEY for a vendor package (the first / only laptop).
+"""Activation KEY and activation LINK for a vendor package.
 
 Every paid package gets one random key. The customer pastes it into LaptopSeal's
 existing license box. Rules, kept deliberately simple:
@@ -12,6 +12,11 @@ existing license box. Rules, kept deliberately simple:
 
 Nothing here talks to the desktop app: the existing key box already calls
 /laptopseal/activate_key and /laptopseal/check_license, which now understand these keys.
+
+The LINK is for every laptop after the first. It carries a 256-bit random token in the part
+of the web address after "#", which browsers never send to a server. The token is tied to ONE
+package, lasts as long as that package, and is stored the same way as the key (a hash to find
+it, an encrypted copy so the same link can be sent again).
 """
 
 import datetime as dt
@@ -238,3 +243,87 @@ def key_license_status(db, raw_key, device_id, *, now=None):
             'expires_at_utc': expires.replace(tzinfo=dt.timezone.utc).isoformat(),
             'server_time_utc': now_naive.replace(tzinfo=dt.timezone.utc).isoformat(),
             'devices_used': package['allocated_count'], 'max_devices': package['max_devices']}
+
+
+# --- the link -----------------------------------------------------------------
+
+LINK_TOKEN = re.compile(r'^[A-Za-z0-9_-]{43}$')        # secrets.token_urlsafe(32) is 43 characters
+LINK_PATH = '/laptopseal/vendor/link'
+
+
+def generate_link_token():
+    return secrets.token_urlsafe(32)
+
+
+def valid_link_token(value):
+    return isinstance(value, str) and LINK_TOKEN.fullmatch(value) is not None
+
+
+def link_hash(token):
+    if not valid_link_token(token):
+        raise ValueError('Not an activation link token.')
+    return _hash('vendor-access-link:' + token)
+
+
+def link_url(token, base):
+    """The web address a customer opens. The token sits after the '#', so it is never sent to
+    the server by the browser, written to server logs, or passed on in a Referer header."""
+    return base.rstrip('/') + LINK_PATH + '#t=' + token
+
+
+def new_link_fields(cipher):
+    if cipher is None:
+        raise RuntimeError('Secure link delivery is not configured.')
+    token = generate_link_token()
+    return {'link_hash': link_hash(token),
+            'link_encrypted': cipher.encrypt(token.encode('ascii')).decode('ascii')}
+
+
+def new_access_fields(cipher):
+    """Key AND link fields for a NEW package."""
+    return {**new_key_fields(cipher), **new_link_fields(cipher)}
+
+
+def reveal_link_token(package, cipher):
+    token = (package or {}).get('link_encrypted')
+    if not token or cipher is None:
+        return None
+    try:
+        return cipher.decrypt(token.encode('ascii')).decode('ascii')
+    except (InvalidToken, ValueError):
+        return None
+
+
+def ensure_access(db, package, cipher):
+    """Make sure an OLDER package has both a key and a link. Never replaces one that exists.
+
+    Returns (key, link_token); either is None only if it exists but cannot be decrypted.
+    """
+    key = ensure_key(db, package, cipher)
+    token = reveal_link_token(package, cipher)
+    if not token and not package.get('link_hash'):
+        fields = new_link_fields(cipher)
+        updated = db.ls_vendor_packages.update_one(
+            {'_id': package['_id'], 'link_hash': {'$exists': False}}, {'$set': fields})
+        if updated.modified_count == 1:
+            package.update(fields)
+        else:                                          # someone else created one first
+            package.update({k: v for k, v in db.ls_vendor_packages.find_one(
+                {'_id': package['_id']}).items() if k in ('link_hash', 'link_encrypted')})
+        token = reveal_link_token(package, cipher)
+    return key, token
+
+
+def package_for_link(db, token, *, now=None, **opts):
+    """The package a link belongs to, or None. Expired, revoked and unknown links look the same."""
+    if not valid_link_token(token):
+        return None
+    now = _stored(now or utcnow())
+    package = db.ls_vendor_packages.find_one({'link_hash': link_hash(token)}, **opts)
+    if not package:
+        return None
+    try:
+        _usable_package(db, package, now)
+    except KeyRefused:
+        return None
+    return package

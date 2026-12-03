@@ -244,7 +244,7 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
 
     def keyed(self, package):
         # Give a hand-made package a real key, exactly as the checkout does.
-        package.update(vendor_access.new_key_fields(vendor_access.cipher_from_env()))
+        package.update(vendor_access.new_access_fields(vendor_access.cipher_from_env()))
         return package, vendor_access.reveal_key(package, vendor_access.cipher_from_env())
 
     def test_production_email_notice_carries_the_activation_key(self):
@@ -256,11 +256,10 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
              patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
             self.assertTrue(self.backend._send_vendor_package_email(package, EMAIL))
         sender.assert_called_once()
-        self.assertIn('laptopseal/vendor', sender.call_args.args[2])
         self.assertIn('20 laptops', sender.call_args.args[3])
         self.assertIn('₦30,000', sender.call_args.args[3])
         self.assertIn('21 November 2026', sender.call_args.args[3])
-        self.assertIn('Scan the laptop QR code', sender.call_args.args[3])      # more laptops, for now
+        self.assertIn('Activate with QR Code', sender.call_args.args[3])         # the link's instructions
         self.assertIn('YOUR ACTIVATION KEY', sender.call_args.args[3])
         self.assertIn(key, sender.call_args.args[3])
         self.assertIn(key, sender.call_args.args[2])
@@ -482,6 +481,171 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         self.assertTrue(self.backend._fulfill_verified_vendor_payment(intent, transaction)['success'])
         self.assertEqual(self.key_of(self.db.ls_vendor_packages.find_one(
             {'purchase_reference': reference})), first_key)             # never replaced
+
+    # --- activation link: shown, emailed, opened, and re-sent (the SAME key and link) ---
+
+    SITE = 'https://lightideastechnology.com.ng'
+
+    def link_of(self, package):
+        return vendor_access.reveal_link_token(package, vendor_access.cipher_from_env())
+
+    def go_live(self, package):
+        """Make a test-mode package behave like a production one so the real email code runs."""
+        self.db.ls_vendor_packages.update_one({'_id': package['_id']}, {'$set': {'environment': 'production'}})
+        return self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+
+    def resend(self, email, **kwargs):
+        return self.client.post('/api/laptopseal/vendor/resend', json={'email': email}, **kwargs)
+
+    def test_the_confirmation_page_shows_the_link_with_a_copy_button(self):
+        package = self.paid_package('basic')
+        token = self.link_of(package)
+        page = self.client.get('/laptopseal/vendor/confirmation').get_data(as_text=True)
+        self.assertIn('/laptopseal/vendor/link#t=' + token, page)
+        self.assertIn('data-copy="activation-link"', page)
+        self.assertIn('Copy link', page)
+        self.assertIn('Activate with QR Code', page)
+        self.assertNotIn('?t=', page)                                  # never a query string
+        self.assertNotIn('vendor portal', page.lower())
+        self.assertNotIn('sign-in code', page.lower())
+
+    def test_a_one_laptop_package_still_shows_the_link_with_a_note(self):
+        self.paid_package('single')
+        page = self.client.get('/laptopseal/vendor/confirmation').get_data(as_text=True)
+        self.assertIn('/laptopseal/vendor/link#t=', page)
+        self.assertIn('covers one laptop, so you only need the key', page)
+
+    def test_the_link_page_is_plain_and_carries_no_token(self):
+        package = self.paid_package('basic')
+        response = self.client.get('/laptopseal/vendor/link')
+        self.assertEqual(response.status_code, 200)
+        page = response.get_data(as_text=True)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(response.headers['Referrer-Policy'], 'no-referrer')
+        self.assertIn('laptopseal-vendor-link.js', page)
+        self.assertIn('id="continue"', page)
+        self.assertNotIn(self.link_of(package), page)
+        # Asking for the page with a token in the fragment or in the query string changes nothing.
+        with_query = self.client.get('/laptopseal/vendor/link?t=' + self.link_of(package))
+        self.assertEqual(with_query.get_data(as_text=True), page)
+        self.assertEqual(self.db.ls_vendor_sessions.count_documents({}), 0)    # opening it opened nothing
+
+    def test_the_email_has_the_key_and_the_link_and_no_sign_in_code_step(self):
+        package = self.paid_package('basic')
+        package = self.go_live(package)
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
+            self.assertTrue(self.backend._send_vendor_package_email(package, EMAIL))
+        subject, html, text = sender.call_args.args[1:4]
+        key, token = self.key_of(package), self.link_of(package)
+        link = self.SITE + '/laptopseal/vendor/link#t=' + token
+        self.assertEqual(subject, 'Your LaptopSeal activation key and link')
+        for body in (html, text):
+            self.assertIn(key, body)
+            self.assertIn(link, body)
+        self.assertIn('href="' + link + '"', html)
+        for old in ('sign-in code', 'Verify your email', 'verification code', 'one-time code'):
+            self.assertNotIn(old.lower(), text.lower(), old)
+        self.assertIn('Enter License Key', text)
+        self.assertIn('Activate with QR Code', text)
+        self.assertIn('do not share them', text)
+
+    def test_the_email_is_not_sent_if_either_the_key_or_the_link_is_missing(self):
+        package = self.go_live(self.paid_package('basic'))
+        for field in ('link_encrypted', 'key_encrypted'):
+            broken = {k: v for k, v in package.items() if k != field}
+            with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+                 patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
+                self.assertFalse(self.backend._send_vendor_package_email(broken, EMAIL), field)
+            sender.assert_not_called()
+
+    def test_resend_sends_the_same_key_and_the_same_link_and_changes_nothing(self):
+        package = self.go_live(self.paid_package('basic'))
+        before = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
+            answer = self.resend(' ' + EMAIL.upper() + ' ')
+        self.assertEqual(answer.status_code, 202)
+        sender.assert_called_once()
+        self.assertEqual(sender.call_args.args[0], EMAIL)
+        self.assertEqual(sender.call_args.args[1], 'Your LaptopSeal activation key and link (sent again)')
+        self.assertIn(self.key_of(package), sender.call_args.args[3])
+        self.assertIn(self.link_of(package), sender.call_args.args[3])
+        after = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        for field in ('key_hash', 'key_encrypted', 'link_hash', 'link_encrypted', 'issued_at',
+                      'expires_at', 'allocated_count', 'key_device_hash'):
+            self.assertEqual(after[field], before[field], field)          # nothing new, window unchanged
+
+    def test_resend_answers_exactly_the_same_for_known_unknown_and_throttled_addresses(self):
+        package = self.go_live(self.paid_package('basic'))
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
+            known = self.resend(EMAIL)
+            throttled = self.resend(EMAIL)                                # inside the 60 second pause
+            unknown = self.resend('nobody@example.test')
+        for answer in (known, throttled, unknown):
+            self.assertEqual(answer.status_code, 202)
+        self.assertEqual(known.get_data(), throttled.get_data())
+        self.assertEqual(known.get_data(), unknown.get_data())
+        self.assertEqual(list(known.json), ['message'])
+        sender.assert_called_once()                                       # only the first, known request mailed
+        self.assertIsNone(self.db.ls_vendor_identities.find_one({'email': 'nobody@example.test'}))
+
+    def test_resend_rejects_bad_requests_without_revealing_anything(self):
+        self.go_live(self.paid_package('basic'))
+        self.assertEqual(self.resend('not-an-email').status_code, 400)
+        self.assertEqual(self.resend('').status_code, 400)
+        self.assertEqual(self.client.post('/api/laptopseal/vendor/resend', data='email=' + EMAIL).status_code, 403)
+        self.assertEqual(self.resend(EMAIL, headers={'Origin': 'https://evil.example.test'}).status_code, 403)
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
+            self.resend(EMAIL, headers={'Sec-Fetch-Site': 'cross-site'})
+        sender.assert_not_called()
+
+    def test_resend_covers_each_active_package_but_not_expired_revoked_or_other_peoples(self):
+        first = self.go_live(self.paid_package('single'))
+        second = self.go_live(self.paid_package('basic'))
+        expired = self.go_live(self.paid_package('business'))
+        revoked = self.go_live(self.paid_package('unlimited'))
+        self.db.ls_vendor_packages.update_one({'_id': expired['_id']}, {'$set': {
+            'expires_at': dt.datetime.utcnow() - dt.timedelta(days=1)}})
+        self.db.ls_vendor_packages.update_one({'_id': revoked['_id']}, {'$set': {'status': 'revoked'}})
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
+            self.resend(EMAIL)
+        bodies = [call.args[3] for call in sender.call_args_list]
+        self.assertEqual(len(bodies), 2)
+        sent_keys = {self.key_of(first), self.key_of(second)}
+        self.assertEqual({k for k in sent_keys if any(k in b for b in bodies)}, sent_keys)
+        for left_out in (expired, revoked):
+            self.assertFalse(any(self.key_of(left_out) in b for b in bodies))
+
+    def test_resend_never_mixes_in_a_test_package_on_the_real_site(self):
+        self.paid_package('basic')                                   # still environment "test"
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
+            self.assertEqual(self.resend(EMAIL).status_code, 202)
+        sender.assert_not_called()
+
+    def test_resend_gives_an_older_package_its_key_and_link_once(self):
+        package = self.go_live(self.paid_package('basic'))
+        self.db.ls_vendor_packages.update_one({'_id': package['_id']}, {'$unset': {
+            'key_hash': '', 'key_encrypted': '', 'link_hash': '', 'link_encrypted': ''}})
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True) as sender:
+            self.resend(EMAIL)
+        made = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        self.assertTrue(vendor_access.looks_like_key(self.key_of(made)))
+        self.assertIn(self.key_of(made), sender.call_args.args[3])
+        self.assertIn(self.link_of(made), sender.call_args.args[3])
+
+    def test_a_failed_send_leaves_everything_alone_and_looks_the_same_to_the_caller(self):
+        package = self.go_live(self.paid_package('basic'))
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', side_effect=RuntimeError('mail down')):
+            answer = self.resend(EMAIL)
+        self.assertEqual(answer.status_code, 202)
+        self.assertEqual(list(answer.json), ['message'])
 
     # --- installer link: the website's own /laptopseal/download route (phones get a notice) ---
 

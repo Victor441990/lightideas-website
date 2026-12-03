@@ -260,12 +260,13 @@
 <section class="doors" aria-label="Get started">
     <div class="door">
         <div class="door-label">ALREADY PAID?</div>
-        <h2>Activate this laptop</h2>
-        <p>Type the email you paid with. We'll take you to the secure portal and send a sign-in code to that address. Then you'll see your package, and you can scan the QR that LaptopSeal shows on your laptop. If there is no package for that email, we'll tell you.</p>
-        <form class="door-form" id="paid-form" action="/laptopseal/vendor" method="get">
+        <h2>Resend my access</h2>
+        <p>Type the email you paid with. If a package exists for it, we'll email the same activation key and link to that address again. We never say whether an email has a package.</p>
+        <form class="door-form" id="paid-form">
             <input type="email" id="paid-email" placeholder="Email you paid with" autocomplete="email" maxlength="254" required aria-label="Email you paid with">
-            <button type="submit" class="door-go">Go</button>
+            <button type="submit" class="door-go">Send</button>
         </form>
+        <p id="paid-message" role="status" aria-live="polite" style="margin:12px 0 0;font-size:13px;color:#4ade80"></p>
     </div>
     <div class="door">
         <div class="door-label">NEW HERE?</div>
@@ -449,17 +450,36 @@
 </footer>
 
 <script>
-    // "Already paid?" box: no lookup happens here. We only carry the typed email to the
-    // secure vendor portal in the URL fragment (the part after #), which is never sent to
-    // the server or written to logs. The portal then sends the normal sign-in code.
+    // "Already paid?" box. It only asks the server to email the SAME key and link again; the
+    // answer is identical for every address, so nobody can use it to find out who has bought.
     (function () {
         var form = document.getElementById('paid-form');
         var input = document.getElementById('paid-email');
+        var message = document.getElementById('paid-message');
         form.addEventListener('submit', function (event) {
             event.preventDefault();
             var value = input.value.trim();
             if (!value || !input.checkValidity()) { input.reportValidity(); return; }
-            window.location.href = '/laptopseal/vendor#email=' + encodeURIComponent(value);
+            var button = form.querySelector('button');
+            button.disabled = true;
+            message.style.color = '#4ade80';
+            message.textContent = 'Sending...';
+            fetch('/api/laptopseal/vendor/resend', {
+                method: 'POST', credentials: 'same-origin', cache: 'no-store',
+                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({email: value})
+            })
+                .then(function (response) {
+                    return response.json().then(function (data) { return {ok: response.ok, data: data}; });
+                })
+                .then(function (result) {
+                    message.style.color = result.ok ? '#4ade80' : '#f87171';
+                    message.textContent = result.data.message || result.data.error || 'Something went wrong. Please try again.';
+                })
+                .catch(function () {
+                    message.style.color = '#f87171';
+                    message.textContent = 'Could not reach the server. Please try again.';
+                })
+                .then(function () { setTimeout(function () { button.disabled = false; }, 5000); });
         });
     })();
 </script>

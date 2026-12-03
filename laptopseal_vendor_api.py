@@ -15,8 +15,9 @@ from laptopseal_vendor import (
     VendorLicenseError, approve_challenge, challenge_status, cancel_challenge, create_challenge,
     signed_entitlement, refresh_signed_entitlement, utcnow,
 )
+import laptopseal_vendor_access as vendor_access
 from laptopseal_vendor_auth import (
-    _take_request_slot, create_vendor_session, get_vendor_session,
+    _hash, _take_request_slot, create_vendor_session, get_vendor_session,
     normalize_email, request_verification_code, revoke_vendor_session, rotate_csrf,
     valid_csrf, verify_email_code,
 )
@@ -183,7 +184,9 @@ def register_vendor_api(app, get_db, send_brevo_email, *,
             return error
         csrf = rotate_csrf(get_db(), request.cookies.get(COOKIE))
         return jsonify({'authenticated': True, 'csrf_token': csrf,
-                        'expires_at': _iso(record['expires_at'])})
+                        'expires_at': _iso(record['expires_at']),
+                        'scoped': bool(record.get('package_scope')),
+                        'package_id': record.get('package_scope')})
 
     @bp.post('/auth/logout')
     def logout():
@@ -200,7 +203,10 @@ def register_vendor_api(app, get_db, send_brevo_email, *,
         record, error = require_vendor()
         if error:
             return error
-        docs = get_db().ls_vendor_packages.find({'vendor_id': record['vendor_id']}).sort('issued_at', -1)
+        query = {'vendor_id': record['vendor_id']}
+        if record.get('package_scope'):
+            query['_id'] = record['package_scope']
+        docs = get_db().ls_vendor_packages.find(query).sort('issued_at', -1)
         return jsonify({'packages': [package_view(p) for p in docs]})
 
     @bp.get('/packages/<package_id>')
@@ -209,6 +215,8 @@ def register_vendor_api(app, get_db, send_brevo_email, *,
         if error:
             return error
         db = get_db()
+        if record.get('package_scope') and package_id != record['package_scope']:
+            return jsonify({'error': 'Package unavailable.'}), 404
         package = db.ls_vendor_packages.find_one({'_id': package_id,
                                                    'vendor_id': record['vendor_id']})
         if not package:
@@ -274,6 +282,8 @@ def register_vendor_api(app, get_db, send_brevo_email, *,
         if error:
             return error
         data = json_data() or {}
+        if record.get('package_scope') and data.get('package_id') != record['package_scope']:
+            return jsonify({'error': 'Challenge or package unavailable.'}), 409
         try:
             allocation = approve_challenge(
                 get_db(), challenge_id, data.get('qr_secret'), record['vendor_id'],
@@ -315,6 +325,46 @@ def register_vendor_api(app, get_db, send_brevo_email, *,
         if not cancelled:
             return jsonify({'error': 'Challenge is no longer pending.'}), 409
         return jsonify({'status': 'cancelled'})
+
+    @bp.post('/link/exchange')
+    def link_exchange():
+        """Trade an activation-link token for a short session that can touch ONE package.
+
+        The token arrives in the request body (the page read it from the URL fragment after
+        an explicit click). Expired, revoked and unknown links all answer the same way.
+        """
+        data = json_data()
+        if data is None or not same_origin():
+            return jsonify({'error': 'Invalid request.'}), 400
+        refused = jsonify({'error': 'This link is not valid or has expired.'}), 404
+        token = data.get('token')
+        db = get_db()
+        now = utcnow().replace(tzinfo=None)
+        try:
+            if not _take_request_slot(db, 'link-ip:' + (request.remote_addr or 'unknown'),
+                                      20, dt.timedelta(0), now):
+                return jsonify({'error': 'Try again later.'}), 429
+            package = vendor_access.package_for_link(db, token, now=now)
+            if package is None:
+                return refused
+            # Holding the link that was emailed to the buyer proves the mailbox, so the identity
+            # counts as verified (only if it was not already). That grants nothing by itself.
+            db.ls_vendor_identities.update_one(
+                {'_id': package['vendor_id'], 'verified_at': {'$exists': False}},
+                {'$set': {'verified_at': now, 'verified_via': 'activation_link'}})
+            session_token, csrf = create_vendor_session(
+                db, package['vendor_id'], request.cookies.get(COOKIE), package_scope=package['_id'])
+            # A record that the link was used (no token, no address; only a short fingerprint).
+            db.ls_license_audit.insert_one({
+                'event': 'vendor_link_exchanged', 'package_id': package['_id'], 'created_at': now,
+                'client': _hash('ip:' + (request.remote_addr or 'unknown'))[:16]})
+        except RuntimeError:
+            return jsonify({'error': 'Activation links are unavailable.'}), 503
+        response = make_response(jsonify({'authenticated': True, 'csrf_token': csrf, 'scoped': True,
+                                          'package_id': package['_id']}))
+        response.set_cookie(COOKIE, session_token, max_age=8 * 3600, httponly=True,
+                            secure=not local_test_request(), samesite='Lax', path=PREFIX)
+        return response
 
     @bp.post('/entitlements/check')
     def check_entitlement():
