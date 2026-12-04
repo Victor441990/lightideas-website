@@ -473,5 +473,138 @@ class UnbindTests(AccessBase):
         self.assertEqual((view['allocated_count'], view['max_devices']), (1, 2))
 
 
+class OverviewTests(AccessBase):
+    """Owner-only overview of every vendor package."""
+
+    def make(self, email, plan, max_devices, amount, *, days=30, status='active', environment='production',
+             source='paystack_verified', used=0, key=True, link=True, tied=False, delivery='sent',
+             emailed=None, opened=0):
+        identity = self.db.ls_vendor_identities.find_one({'email': email})
+        if not identity:
+            identity = {'_id': uuid.uuid4().hex, 'email': email, 'created_at': NOW}
+            self.db.ls_vendor_identities.insert_one(identity)
+        doc = {'_id': uuid.uuid4().hex, 'vendor_id': identity['_id'], 'plan_id': plan, 'amount_kobo': amount,
+               'currency': 'NGN', 'max_devices': max_devices, 'allocated_count': used, 'issued_at': NOW,
+               'expires_at': NOW + dt.timedelta(days=days), 'source': source, 'environment': environment,
+               'status': status, 'delivery_status': delivery,
+               'purchase_reference': 'LSV_' + uuid.uuid4().hex[:10]}
+        if key:
+            doc.update(access.new_key_fields(self.cipher))
+            if tied:
+                doc['key_device_hash'] = 'f' * 64
+        if link:
+            doc.update(access.new_link_fields(self.cipher))
+        if emailed:
+            doc['access_emailed_at'] = NOW
+            doc['access_email_count'] = emailed
+        self.db.ls_vendor_packages.insert_one(doc)
+        for _ in range(opened):
+            self.db.ls_license_audit.insert_one({'event': 'vendor_link_exchanged', 'package_id': doc['_id']})
+        return doc
+
+    def populate(self):
+        p = {}
+        p['sent'] = self.make('buyer1@example.test', 'basic', 5, 800000, used=2, tied=True, emailed=2, opened=3)
+        p['unused'] = self.make('buyer2@example.test', 'single', 1, 200000)
+        p['expired'] = self.make('buyer3@example.test', 'business', 20, 3000000, days=-1, tied=True, emailed=1)
+        p['revoked'] = self.make('buyer4@example.test', 'unlimited', 200, 6000000, status='revoked')
+        p['old'] = self.make('buyer5@example.test', 'single', 1, 200000, key=False, link=False)
+        p['owner'] = self.make('owner@example.test', 'unlimited', 200, 0, days=3650, source='owner_issued',
+                               key=False, link=False, delivery='not_applicable', used=1)
+        p['test'] = self.make('tester@example.test', 'basic', 5, 800000, environment='test',
+                              delivery='skipped_test', used=3)
+        return p
+
+    def overview(self):
+        return access.admin_overview(self.db, now=NOW + dt.timedelta(hours=1))
+
+    def row(self, overview, package):
+        return next(r for r in overview['packages'] if r['id'] == package['_id'])
+
+    def test_totals_count_every_package_and_split_live_from_test(self):
+        self.populate()
+        s = self.overview()['summary']
+        self.assertEqual((s['total'], s['live'], s['test']), (7, 6, 1))
+        self.assertEqual((s['active'], s['expired'], s['revoked']), (5, 1, 1))
+        # active packages: Basic 5, Single 1, old Single 1, owner 200, test Basic 5 | used: 2 + 0 + 0 + 1 + 3
+        self.assertEqual((s['slots_used'], s['slots_total']), (6, 5 + 1 + 1 + 200 + 5))
+        self.assertEqual(s['links_opened'], 3)
+
+    def test_live_revenue_counts_only_real_payments_not_owner_or_test_packages(self):
+        self.populate()
+        self.assertEqual(self.overview()['summary']['live_revenue_naira'], 8000 + 2000 + 30000 + 60000 + 2000)
+
+    def test_key_counts_are_for_live_packages_only(self):
+        self.populate()
+        s = self.overview()['summary']
+        self.assertEqual((s['keys_tied'], s['keys_unused'], s['no_key_yet']), (2, 2, 2))
+
+    def test_each_row_says_who_what_how_many_and_whether_it_is_active(self):
+        p = self.populate()
+        ov = self.overview()
+        sent = self.row(ov, p['sent'])
+        self.assertEqual((sent['email'], sent['plan_id'], sent['price_naira']), ('buyer1@example.test', 'basic', 8000))
+        self.assertEqual((sent['allocated_count'], sent['max_devices'], sent['state']), (2, 5, 'active'))
+        self.assertEqual(sent['days_left'], 29)
+        self.assertEqual(self.row(ov, p['expired'])['state'], 'expired')
+        self.assertEqual(self.row(ov, p['expired'])['days_left'], 0)
+        self.assertEqual(self.row(ov, p['revoked'])['state'], 'revoked')
+
+    def test_key_link_and_email_states_are_plain_and_accurate(self):
+        p = self.populate()
+        ov = self.overview()
+        sent, unused = self.row(ov, p['sent']), self.row(ov, p['unused'])
+        self.assertEqual((sent['key'], sent['link'], sent['link_opened']), ('tied', 'created', 3))
+        self.assertEqual((sent['email_code'], sent['email_label']), ('sent', 'Sent 2x'))
+        self.assertEqual((unused['key'], unused['link']), ('unused', 'created'))
+        self.assertEqual(unused['email_code'], 'not_emailed')           # created, but no key email went out yet
+        old = self.row(ov, p['old'])
+        self.assertEqual((old['key'], old['link'], old['email_code']), ('none', 'none', 'old_email_only'))
+        self.assertIn('Resend', old['email_label'])
+        self.assertEqual(self.row(ov, p['owner'])['email_code'], 'owner')
+        self.assertEqual(self.row(ov, p['test'])['email_code'], 'test_mode')
+        self.assertEqual(self.row(ov, p['test'])['environment'], 'test')
+
+    def test_a_failed_send_shows_as_not_sent_yet(self):
+        package = self.make('late@example.test', 'basic', 5, 800000, delivery='pending')
+        self.assertEqual(access.access_email_state(package)[0], 'pending')
+        fresh = access.admin_overview(self.db, now=NOW)
+        self.assertEqual(self.row(fresh, package)['email_code'], 'pending')
+
+    def test_it_never_contains_a_key_a_link_a_hash_or_an_encrypted_copy(self):
+        p = self.populate()
+        text = repr(self.overview())
+        for package in p.values():
+            stored = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+            for field in ('key_hash', 'key_encrypted', 'link_hash', 'link_encrypted', 'key_device_hash'):
+                if stored.get(field):
+                    self.assertNotIn(stored[field], text, field)
+            key = access.reveal_key(stored, self.cipher)
+            token = access.reveal_link_token(stored, self.cipher)
+            if key:
+                self.assertNotIn(key, text)
+            if token:
+                self.assertNotIn(token, text)
+
+    def test_an_empty_system_and_a_package_without_a_known_buyer_do_not_break_it(self):
+        empty = access.admin_overview(self.db, now=NOW)
+        self.assertEqual(empty['packages'], [])
+        self.assertEqual(empty['summary']['total'], 0)
+        orphan = self.make('gone@example.test', 'single', 1, 200000)
+        self.db.ls_vendor_identities.delete_many({})
+        row = self.row(access.admin_overview(self.db, now=NOW), orphan)
+        self.assertEqual(row['email'], '')
+
+    def test_newest_first_and_the_list_is_capped(self):
+        for n in range(5):
+            doc = self.make('buyer%d@example.test' % n, 'single', 1, 200000)
+            self.db.ls_vendor_packages.update_one(
+                {'_id': doc['_id']}, {'$set': {'issued_at': NOW + dt.timedelta(minutes=n)}})
+        ordered = access.admin_overview(self.db, now=NOW, limit=3)
+        self.assertEqual(len(ordered['packages']), 3)
+        issued = [r['issued_at'] for r in ordered['packages']]
+        self.assertEqual(issued, sorted(issued, reverse=True))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -396,3 +396,77 @@ def admin_package_view(db, package):
         'allocations': [{'id': a['_id'], 'slot': a['slot'], 'device_hint': a['device_hash'][:10],
                          'allocated_at': a['allocated_at'].isoformat() + 'Z',
                          'via': a.get('via', 'qr')} for a in allocations]}
+
+
+# --- admin: overview of every vendor package ---------------------------------------
+
+def access_email_state(package):
+    """(code, plain-English label) for whether the key and link were actually emailed."""
+    has_both = bool(package.get('key_hash')) and bool(package.get('link_hash'))
+    delivery = package.get('delivery_status')
+    if package.get('source') == 'owner_issued':
+        return ('owner', 'Owner package: not emailed' if not package.get('access_emailed_at')
+                else 'Sent ' + str(package.get('access_email_count', 1)) + 'x')
+    if not has_both:
+        if delivery == 'sent':
+            return ('old_email_only', 'Old email only, no key/link yet (use Resend)')
+        return ('no_access', 'No key/link yet')
+    if package.get('access_emailed_at'):
+        return ('sent', 'Sent ' + str(package.get('access_email_count', 1)) + 'x')
+    if delivery == 'skipped_test':
+        return ('test_mode', 'Test mode: no email sent')
+    if delivery in ('pending', 'sending'):
+        return ('pending', 'Email not sent yet (will retry)')
+    return ('not_emailed', 'Created, not emailed yet')
+
+
+def admin_overview(db, *, now=None, limit=500):
+    """OWNER-ONLY: every vendor package, newest first, plus totals. Never any secret."""
+    now = _stored(now or utcnow())
+    packages = list(db.ls_vendor_packages.find({}).sort('issued_at', -1).limit(limit))
+    emails = {i['_id']: i.get('email', '') for i in db.ls_vendor_identities.find(
+        {'_id': {'$in': list({p['vendor_id'] for p in packages})}})}
+    opened = {}
+    for entry in db.ls_license_audit.find({'event': 'vendor_link_exchanged'}):
+        opened[entry.get('package_id')] = opened.get(entry.get('package_id'), 0) + 1
+    rows = []
+    summary = {'total': 0, 'live': 0, 'test': 0, 'active': 0, 'expired': 0, 'revoked': 0,
+               'slots_used': 0, 'slots_total': 0, 'keys_unused': 0, 'keys_tied': 0,
+               'no_key_yet': 0, 'links_opened': 0, 'live_revenue_naira': 0}
+    for p in packages:
+        if p.get('status') != 'active':
+            state = 'revoked'
+        elif p['expires_at'] <= now:
+            state = 'expired'
+        else:
+            state = 'active'
+        environment = p.get('environment')
+        paid = p.get('source') == 'paystack_verified' and environment == 'production'
+        key = 'none' if not p.get('key_hash') else ('tied' if p.get('key_device_hash') else 'unused')
+        email_code, email_label = access_email_state(p)
+        summary['total'] += 1
+        summary['live' if environment == 'production' else 'test'] += 1
+        summary[state] += 1
+        if state == 'active':
+            summary['slots_used'] += p['allocated_count']
+            summary['slots_total'] += p['max_devices']
+        if environment == 'production':
+            summary['keys_unused'] += key == 'unused'
+            summary['keys_tied'] += key == 'tied'
+            summary['no_key_yet'] += key == 'none'
+        summary['links_opened'] += opened.get(p['_id'], 0)
+        if paid:
+            summary['live_revenue_naira'] += p.get('amount_kobo', 0) // 100
+        rows.append({
+            'id': p['_id'], 'email': emails.get(p['vendor_id'], ''), 'plan_id': p['plan_id'],
+            'price_naira': p.get('amount_kobo', 0) // 100, 'source': p.get('source'),
+            'environment': environment, 'state': state, 'issued_at': p['issued_at'].isoformat() + 'Z',
+            'expires_at': p['expires_at'].isoformat() + 'Z',
+            'days_left': max(0, (p['expires_at'] - now).days) if state == 'active' else 0,
+            'max_devices': p['max_devices'], 'allocated_count': p['allocated_count'],
+            'key': key, 'link': 'created' if p.get('link_hash') else 'none',
+            'link_opened': opened.get(p['_id'], 0),
+            'email_code': email_code, 'email_label': email_label,
+            'access_emailed_at': (p['access_emailed_at'].isoformat() + 'Z')
+            if p.get('access_emailed_at') else None})
+    return {'summary': summary, 'packages': rows}

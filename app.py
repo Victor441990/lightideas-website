@@ -1532,6 +1532,15 @@ def _deliver_vendor_package_email(db, package, email):
     sent = _send_vendor_package_email(claimed, email)
     collection.update_one({'_id': package['_id'], 'delivery_status': 'sending'},
                           {'$set': {'delivery_status': 'sent' if sent else 'pending'}})
+    if sent:
+        _note_access_email(db, package['_id'])
+
+
+def _note_access_email(db, package_id):
+    """Remember that the key + link email really went out (the admin overview shows it)."""
+    db.ls_vendor_packages.update_one(
+        {'_id': package_id},
+        {'$set': {'access_emailed_at': datetime.datetime.utcnow()}, '$inc': {'access_email_count': 1}})
 
 
 def _fulfill_verified_vendor_payment(intent, transaction):
@@ -2422,6 +2431,16 @@ def laptopseal_vendor_purchase():
     return response
 
 
+@app.route('/api/laptopseal/vendor-packages/overview')
+def vendor_packages_overview():
+    """OWNER-ONLY: every vendor package (buyer, plan, slots used, status, key/link/email state)."""
+    if not session.get('admin_logged_in'):
+        return jsonify({'success': False, 'error': 'Unauthorized'}), 401
+    response = jsonify(vendor_access.admin_overview(get_db()))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 @app.route('/api/laptopseal/vendor-packages')
 def vendor_packages_admin():
     """OWNER-ONLY lookup of vendor packages by buyer email, purchase reference or package id."""
@@ -2515,7 +2534,8 @@ def vendor_resend_access():
             cipher = vendor_access.cipher_from_env()
             for package in packages:
                 vendor_access.ensure_access(db, package, cipher)
-                _send_vendor_package_email(package, email, resent=True)
+                if _send_vendor_package_email(package, email, resent=True):
+                    _note_access_email(db, package['_id'])
     except Exception:
         pass                                  # the caller is never told what happened inside
     return reply

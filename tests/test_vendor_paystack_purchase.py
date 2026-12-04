@@ -798,6 +798,116 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         block = page[page.index('function vpSay'):page.index('async function revokeOwnerKey')]
         self.assertNotIn('innerHTML', block)                    # customer data is shown as text only
 
+    # --- owner-only overview of every vendor package ---
+
+    def overview_json(self):
+        response = self.client.get('/api/laptopseal/vendor-packages/overview')
+        self.assertEqual(response.status_code, 200)
+        return response.json, response
+
+    def test_the_overview_is_for_the_owner_only(self):
+        package = self.paid_package('basic')
+        self.assertEqual(self.client.get('/api/laptopseal/vendor-packages/overview').status_code, 401)
+        # Neither the buyer's own link session nor holding the key gives access to it.
+        self.client.post('/api/laptopseal/vendor/link/exchange', json={'token': self.link_of(package)})
+        self.assertEqual(self.client.get('/api/laptopseal/vendor-packages/overview').status_code, 401)
+        self.assertEqual(self.backend.app.test_client().get(
+            '/api/laptopseal/vendor-packages/overview').status_code, 401)
+        self.as_admin()
+        data, response = self.overview_json()
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(len(data['packages']), 1)
+
+    def test_a_real_purchase_appears_with_buyer_plan_slots_status_and_key_link_state(self):
+        package = self.paid_package('basic')
+        self.as_admin()
+        data, response = self.overview_json()
+        row = data['packages'][0]
+        self.assertEqual((row['email'], row['plan_id'], row['price_naira']), (EMAIL, 'basic', 8000))
+        self.assertEqual((row['allocated_count'], row['max_devices'], row['state']), (0, 5, 'active'))
+        self.assertEqual((row['key'], row['link'], row['link_opened']), ('unused', 'created', 0))
+        self.assertEqual(row['email_code'], 'test_mode')            # this fixture runs in test mode: no email
+        self.assertEqual(data['summary']['test'], 1)
+        text = response.get_data(as_text=True)
+        for secret in (self.key_of(package), self.link_of(package), package['key_hash'], package['link_hash'],
+                       package['key_encrypted'], package['link_encrypted']):
+            self.assertNotIn(secret, text)
+
+    def test_the_row_changes_as_the_key_is_used_and_the_link_is_opened(self):
+        package = self.paid_package('basic')
+        self.as_admin()
+        self.assertTrue(self.activate(self.key_of(package), self.HARDWARE_A).json['success'])
+        self.client.post('/api/laptopseal/vendor/link/exchange', json={'token': self.link_of(package)})
+        self.client.post('/api/laptopseal/vendor/link/exchange', json={'token': self.link_of(package)})
+        self.as_admin()                                              # the exchange replaced the session cookie
+        row = self.overview_json()[0]['packages'][0]
+        self.assertEqual((row['allocated_count'], row['key'], row['link_opened']), (1, 'tied', 2))
+
+    def test_an_expired_package_shows_as_expired_and_not_in_the_active_totals(self):
+        package = self.paid_package('single')
+        self.db.ls_vendor_packages.update_one({'_id': package['_id']}, {'$set': {
+            'expires_at': dt.datetime.utcnow() - dt.timedelta(days=1)}})
+        self.as_admin()
+        data, _ = self.overview_json()
+        self.assertEqual(data['packages'][0]['state'], 'expired')
+        self.assertEqual((data['summary']['active'], data['summary']['expired']), (0, 1))
+        self.assertEqual(data['summary']['slots_total'], 0)
+
+    def test_the_email_sent_moment_is_recorded_only_when_a_send_really_succeeds(self):
+        reference = self.intent('basic')
+        intent = self.db.ls_payment_intents.find_one({'reference': reference})
+        transaction = self.transaction(reference, 'basic')
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, '_vendor_payment_configuration_error', return_value=None), \
+             patch.object(self.backend, 'send_brevo_email', return_value=False):
+            self.assertTrue(self.backend._fulfill_verified_vendor_payment(intent, transaction)['success'])
+        failed = self.db.ls_vendor_packages.find_one({'purchase_reference': reference})
+        self.assertNotIn('access_emailed_at', failed)                # the send failed: nothing is claimed
+        self.assertEqual(failed['delivery_status'], 'pending')
+        self.as_admin()
+        self.assertEqual(self.overview_json()[0]['packages'][0]['email_code'], 'pending')
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, '_vendor_payment_configuration_error', return_value=None), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True):
+            self.assertTrue(self.backend._fulfill_verified_vendor_payment(intent, transaction)['success'])
+        sent = self.db.ls_vendor_packages.find_one({'purchase_reference': reference})
+        self.assertEqual(sent['access_email_count'], 1)
+        self.assertIsNotNone(sent['access_emailed_at'])
+        row = self.overview_json()[0]['packages'][0]
+        self.assertEqual((row['email_code'], row['email_label']), ('sent', 'Sent 1x'))
+
+    def test_a_resend_adds_to_the_count_and_a_failed_resend_does_not(self):
+        package = self.go_live(self.paid_package('basic'))
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True):
+            self.resend(EMAIL)
+        once = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        self.assertEqual(once['access_email_count'], 1)
+        self.db.ls_vendor_auth_counters.delete_many({})              # skip the 60 second pause
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', side_effect=RuntimeError('mail down')):
+            self.resend(EMAIL)
+        self.assertEqual(self.db.ls_vendor_packages.find_one({'_id': package['_id']})['access_email_count'], 1)
+        self.db.ls_vendor_auth_counters.delete_many({})
+        with patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True):
+            self.resend(EMAIL)
+        self.assertEqual(self.db.ls_vendor_packages.find_one({'_id': package['_id']})['access_email_count'], 2)
+        self.as_admin()
+        self.assertEqual(self.overview_json()[0]['packages'][0]['email_label'], 'Sent 2x')
+
+    def test_the_admin_page_has_the_section_and_the_dashboard_links_to_it(self):
+        self.as_admin()
+        page = self.client.get('/victor-admin/laptopseal').get_data(as_text=True)
+        for text in ('id="vendor-packages"', 'Vendor Packages: every purchase', 'Laptops used',
+                     'Key + link email', 'Keys not used yet', '/api/laptopseal/vendor-packages/overview',
+                     'Live purchases only'):
+            self.assertIn(text, page)
+        block = page[page.index('let vendorOverview'):page.index('async function revokeOwnerKey')]
+        self.assertNotIn('innerHTML', block)                         # buyer details are shown as text only
+        dashboard = (Path(__file__).resolve().parents[1] / 'templates' / 'admin_dashboard.html').read_text(encoding='utf-8')
+        self.assertIn("/victor-admin/laptopseal#vendor-packages", dashboard)
+
     # --- installer link: the website's own /laptopseal/download route (phones get a notice) ---
 
     SITE_DOWNLOAD = 'https://lightideastechnology.com.ng/laptopseal/download'

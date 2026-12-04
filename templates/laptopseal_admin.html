@@ -43,6 +43,22 @@
     @keyframes s { to { transform:rotate(360deg); } }
     .refresh { background:#FFD700; color:#000; border:none; border-radius:40px; padding:8px 20px; font-weight:bold; font-size:0.78em; cursor:pointer; letter-spacing:1px; }
     .refresh:hover { background:#e6b800; }
+
+    /* vendor packages overview */
+    .vp-stats { display:grid; grid-template-columns:repeat(6,1fr); gap:12px; margin-bottom:18px; }
+    .vp-stats .stat { padding:14px 8px; }
+    .vp-stats .stat .num { font-size:1.5em; }
+    .vp-filters { display:flex; gap:18px; align-items:center; flex-wrap:wrap; margin:0 0 14px; color:#999; font-size:0.8em; }
+    .vp-filters select { background:#111; color:#FFD700; border:1px solid #333; border-radius:8px; padding:6px 10px; }
+    .vp-sub { color:#999; font-size:0.8em; line-height:1.6; margin-bottom:14px; }
+    .b-revoked { background:#3f3f46; color:#d4d4d8; }
+    .b-ok { background:#14532d; color:#4ade80; }
+    .b-warn { background:#78350f; color:#fbbf24; }
+    .b-grey { background:#27272a; color:#a1a1aa; }
+    .b-env { background:#1e1b4b; color:#a5b4fc; }
+    .vp-slots { font-variant-numeric:tabular-nums; font-weight:700; }
+    .vp-small { color:#777; font-size:0.85em; }
+    @media (max-width:900px) { .vp-stats { grid-template-columns:repeat(2,1fr); } }
     .owner-control { margin-bottom:24px; }
     .owner-control p { color:#999; font-size:0.8em; line-height:1.6; margin-bottom:12px; }
     .owner-control input { display:block; width:100%; max-width:460px; margin:8px 0; padding:11px;
@@ -73,6 +89,28 @@
     <div class="stat green"><div class="num" id="s-active">—</div><div class="lbl">Active (Paid)</div></div>
     <div class="stat red"><div class="num" id="s-expired">—</div><div class="lbl">Expired</div></div>
     <div class="stat gold"><div class="num" id="s-revenue">—</div><div class="lbl">Total Revenue</div></div>
+</div>
+
+<div class="panel" id="vendor-packages" style="margin-bottom:24px">
+    <div class="panel-title">Vendor Packages: every purchase from the key + link checkout</div>
+    <p class="vp-sub">One row per package bought (or issued by you). It shows the buyer, the plan, how many laptops are used out of the total, whether it is active or expired, and whether the key and link were created and emailed. Keys and links themselves are never shown here. Use <b>Manage</b> to open a package in the unbind tool below.</p>
+    <div class="vp-stats" id="vpStats">
+        <div class="stat gold"><div class="num" id="vs-packages">-</div><div class="lbl">Live packages</div></div>
+        <div class="stat green"><div class="num" id="vs-active">-</div><div class="lbl">Active</div></div>
+        <div class="stat red"><div class="num" id="vs-expired">-</div><div class="lbl">Expired</div></div>
+        <div class="stat gold"><div class="num" id="vs-slots">-</div><div class="lbl">Laptops in use (active)</div></div>
+        <div class="stat gold"><div class="num" id="vs-keys">-</div><div class="lbl">Keys not used yet</div></div>
+        <div class="stat gold"><div class="num" id="vs-revenue">-</div><div class="lbl">Live revenue</div></div>
+    </div>
+    <div class="vp-filters">
+        <label>Show <select id="vpStatus" onchange="renderVendorOverview()">
+            <option value="all">All</option><option value="active">Active</option>
+            <option value="expired">Expired</option><option value="revoked">Revoked</option></select></label>
+        <label><input type="checkbox" id="vpLiveOnly" checked onchange="renderVendorOverview()"> Live purchases only (hide test packages)</label>
+        <button class="refresh" type="button" onclick="loadVendorOverview()">↻ Refresh</button>
+        <span id="vpOverviewNote" class="vp-small"></span>
+    </div>
+    <div id="vpTableWrap"><div class="loading"><span class="spin"></span> Loading...</div></div>
 </div>
 
 <div class="panel owner-control">
@@ -203,6 +241,109 @@ async function unbindVendorDevice(p, a) {
         document.getElementById('vpAdminPassword').value = '';
     }
 }
+let vendorOverview = null;
+const planNames = {single: 'Single', basic: 'Basic', business: 'Business', unlimited: 'Unlimited'};
+const naira = n => '₦' + Number(n || 0).toLocaleString('en-NG');
+const shortDate = iso => new Date(iso).toLocaleDateString('en-GB', {day: 'numeric', month: 'short', year: 'numeric'});
+
+function vpCell(row, text, className) {
+    const cell = document.createElement('td');
+    if (className) cell.className = className;
+    cell.textContent = text;
+    row.appendChild(cell);
+    return cell;
+}
+function vpBadge(cell, text, className) {
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + className;
+    badge.textContent = text;
+    cell.appendChild(badge);
+    return badge;
+}
+async function loadVendorOverview() {
+    const wrap = document.getElementById('vpTableWrap');
+    try {
+        const res = await fetch('/api/laptopseal/vendor-packages/overview', {cache: 'no-store'});
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        vendorOverview = await res.json();
+        renderVendorOverview();
+    } catch (error) {
+        wrap.replaceChildren();
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = 'Could not load vendor packages (' + error.message + ').';
+        wrap.appendChild(empty);
+    }
+}
+function renderVendorOverview() {
+    if (!vendorOverview) return;
+    const s = vendorOverview.summary;
+    document.getElementById('vs-packages').textContent = s.live;
+    document.getElementById('vs-active').textContent = s.active;
+    document.getElementById('vs-expired').textContent = s.expired;
+    document.getElementById('vs-slots').textContent = s.slots_used + ' / ' + s.slots_total;
+    document.getElementById('vs-keys').textContent = s.keys_unused;
+    document.getElementById('vs-revenue').textContent = naira(s.live_revenue_naira);
+    const status = document.getElementById('vpStatus').value;
+    const liveOnly = document.getElementById('vpLiveOnly').checked;
+    const rows = vendorOverview.packages.filter(p =>
+        (status === 'all' || p.state === status) && (!liveOnly || p.environment === 'production'));
+    document.getElementById('vpOverviewNote').textContent = rows.length + ' of ' + vendorOverview.packages.length
+        + ' package(s) shown' + (s.no_key_yet ? ' | ' + s.no_key_yet + ' older live package(s) have no key/link yet' : '');
+    const wrap = document.getElementById('vpTableWrap');
+    wrap.replaceChildren();
+    if (!rows.length) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = 'No packages match.';
+        wrap.appendChild(empty);
+        return;
+    }
+    const table = document.createElement('table');
+    const head = document.createElement('thead').appendChild(document.createElement('tr')).parentNode;
+    for (const title of ['Buyer', 'Plan', 'Price', 'Laptops used', 'Status', 'Bought', 'Expires', 'Key', 'Link', 'Key + link email', ''])
+        { const th = document.createElement('th'); th.textContent = title; head.firstChild.appendChild(th); }
+    table.appendChild(head);
+    const body = document.createElement('tbody');
+    for (const p of rows) {
+        const row = document.createElement('tr');
+        const buyer = vpCell(row, p.email || '(unknown)', 'email');
+        if (p.source === 'owner_issued') vpBadge(buyer, 'owner', 'b-grey').style.marginLeft = '8px';
+        if (p.environment !== 'production') vpBadge(buyer, 'test', 'b-env').style.marginLeft = '8px';
+        vpCell(row, planNames[p.plan_id] || p.plan_id);
+        vpCell(row, p.price_naira ? naira(p.price_naira) : 'free');
+        const full = p.allocated_count >= p.max_devices;
+        vpCell(row, p.allocated_count + ' / ' + p.max_devices, 'vp-slots').style.color = full ? '#fbbf24' : '#4ade80';
+        const state = vpCell(row, '');
+        vpBadge(state, p.state === 'active' ? 'Active (' + p.days_left + ' d left)' : (p.state === 'expired' ? 'Expired' : 'Revoked'),
+                p.state === 'active' ? 'b-active' : (p.state === 'expired' ? 'b-expired' : 'b-revoked'));
+        vpCell(row, shortDate(p.issued_at), 'vp-small');
+        vpCell(row, shortDate(p.expires_at), 'vp-small');
+        const key = vpCell(row, '');
+        vpBadge(key, p.key === 'tied' ? 'In use on a laptop' : (p.key === 'unused' ? 'Created, not used yet' : 'None yet'),
+                p.key === 'tied' ? 'b-ok' : (p.key === 'unused' ? 'b-warn' : 'b-grey'));
+        const link = vpCell(row, '');
+        vpBadge(link, p.link === 'created' ? 'Created' + (p.link_opened ? ' (opened ' + p.link_opened + 'x)' : '') : 'None yet',
+                p.link === 'created' ? 'b-ok' : 'b-grey');
+        const mail = vpCell(row, '');
+        vpBadge(mail, p.email_label + (p.access_emailed_at ? ' (last ' + shortDate(p.access_emailed_at) + ')' : ''),
+                p.email_code === 'sent' ? 'b-ok' : (['owner', 'test_mode'].includes(p.email_code) ? 'b-grey' : 'b-warn'));
+        const manage = vpCell(row, '');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'keybtn';
+        button.textContent = 'Manage';
+        button.addEventListener('click', () => {
+            document.getElementById('vpQuery').value = p.id;
+            findVendorPackages();
+            document.getElementById('vpQuery').scrollIntoView({behavior: 'smooth', block: 'center'});
+        });
+        manage.appendChild(button);
+        body.appendChild(row);
+    }
+    table.appendChild(body);
+    wrap.appendChild(table);
+}
 async function revokeOwnerKey() {
     const password = document.getElementById('ownerAdminPassword').value;
     const message = document.getElementById('ownerMessage');
@@ -285,6 +426,8 @@ function revealKey(i, btn) {
 
 load();
 loadOwnerStatus();
+loadVendorOverview();
+if (location.hash === '#vendor-packages') document.getElementById('vendor-packages').scrollIntoView();
 </script>
 </body>
 </html>
