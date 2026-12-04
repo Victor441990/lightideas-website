@@ -36,7 +36,7 @@ class SyntheticBackend(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
-        if self.path.endswith('/auth/verify'):
+        if self.path.endswith('/auth/verify') or self.path.endswith('/link/exchange'):
             self.send_header('Set-Cookie',
                              'ls_vendor_session=synthetic; Secure; HttpOnly; SameSite=Lax; Path=/api/laptopseal/vendor')
         self.end_headers()
@@ -142,6 +142,72 @@ class PhoneGatewayTests(unittest.TestCase):
                                           origin='https://' + HOST, data=data)
         self.assertEqual(status, 200)
         self.assertIn('Secure', headers['Set-Cookie'])
+
+    # --- the activation link and "email me my key and link again" ---
+
+    TOKEN = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE'
+
+    def test_the_link_page_and_its_script_are_forwarded(self):
+        for path in ('/laptopseal/vendor/link', '/static/js/laptopseal-vendor-link.js'):
+            with self.subTest(path=path):
+                self.assertEqual(self.request('GET', path)[0], 200)
+
+    def test_a_token_is_never_accepted_in_the_address_only_the_bare_pages_are(self):
+        for path in ('/laptopseal/vendor/link?t=' + self.TOKEN, '/laptopseal/vendor/link/' + self.TOKEN,
+                     '/laptopseal/vendor/link#t=' + self.TOKEN, '/laptopseal/vendor/link/..%2Fpurchase',
+                     '/api/laptopseal/vendor/link/exchange'):          # the exchange is POST only
+            with self.subTest(path=path):
+                self.assertEqual(self.request('GET', path)[0], 404)
+        self.assertFalse(SyntheticBackend.seen)
+
+    def test_the_link_exchange_forwards_with_the_secure_cookie_intact(self):
+        payload = json.dumps({'token': self.TOKEN}).encode()
+        status, headers, _ = self.request('POST', '/api/laptopseal/vendor/link/exchange',
+                                          origin='https://' + HOST, data=payload)
+        self.assertEqual(status, 200)
+        self.assertIn('Secure', headers['Set-Cookie'])
+        path, seen_headers, body = SyntheticBackend.seen[-1]
+        self.assertEqual(path, '/api/laptopseal/vendor/link/exchange')
+        self.assertEqual(body, payload)
+        self.assertEqual(seen_headers['Host'], HOST)
+        self.assertEqual(seen_headers['Origin'], 'https://' + HOST)
+        self.assertEqual(self.request('POST', '/api/laptopseal/vendor/link/exchange',
+                                      origin='https://wrong.test', data=payload)[0], 403)   # wrong origin
+        self.assertEqual(self.request('POST', '/api/laptopseal/vendor/link/exchange',
+                                      origin='https://' + HOST, data=b'x' * 5000)[0], 413)  # oversize body
+        self.assertEqual(self.request('POST', '/api/laptopseal/vendor/link/exchange',
+                                      host='wrong.test', origin='https://' + HOST, data=payload)[0], 421)
+
+    def test_resend_forwards_only_for_the_one_approved_test_address(self):
+        good = json.dumps({'email': ' Owner@Example.test '}).encode()
+        self.assertEqual(self.request('POST', '/api/laptopseal/vendor/resend',
+                                      origin='https://' + HOST, data=good)[0], 200)
+        path, headers, body = SyntheticBackend.seen[-1]
+        self.assertEqual(path, '/api/laptopseal/vendor/resend')
+        self.assertEqual(headers['X-LaptopSeal-Phone-Gateway'], 'g' * 43)
+        seen_before = len(SyntheticBackend.seen)
+        for bad in (b'{"email":"other@example.test"}', b'{"email":""}', b'{}', b'not json',
+                    b'{"email":["owner@example.test"]}'):
+            with self.subTest(body=bad):
+                self.assertIn(self.request('POST', '/api/laptopseal/vendor/resend',
+                                           origin='https://' + HOST, data=bad)[0], (400, 403))
+        self.assertEqual(self.request('POST', '/api/laptopseal/vendor/resend',
+                                      origin='https://wrong.test', data=good)[0], 403)
+        self.assertEqual(len(SyntheticBackend.seen), seen_before)         # nothing else reached the site
+
+    def test_everything_still_blocked_stays_blocked(self):
+        for method, path in (('GET', '/laptopseal/vendor/purchase'), ('GET', '/victor-admin/laptopseal'),
+                             ('GET', '/api/laptopseal/vendor-packages?q=x'),
+                             ('POST', '/api/laptopseal/vendor-packages/unbind'),
+                             ('POST', '/api/laptopseal/vendor/initialize_payment'),
+                             ('POST', '/laptopseal/vendor/verify_payment'),
+                             ('POST', '/api/laptopseal/vendor/entitlements/check'),
+                             ('GET', '/laptopseal/vendor/confirmation')):
+            with self.subTest(path=path):
+                data = b'{}' if method == 'POST' else None
+                self.assertEqual(self.request(method, path, origin='https://' + HOST if data else None,
+                                              data=data)[0], 404)
+        self.assertFalse(SyntheticBackend.seen)
 
 
 if __name__ == '__main__':

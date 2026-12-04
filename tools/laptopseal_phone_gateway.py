@@ -21,8 +21,10 @@ CHALLENGE_PATH_RE = re.compile(
     r'/api/laptopseal/vendor/challenges/[a-f0-9]{32}/(?:inspect|approve)\Z')
 GET_PATHS = frozenset({
     '/laptopseal/vendor',
+    '/laptopseal/vendor/link',                 # the activation-link landing page (the token stays in the #fragment)
     '/static/css/laptopseal-vendor.css',
     '/static/js/laptopseal-vendor.js',
+    '/static/js/laptopseal-vendor-link.js',
     '/static/js/jsQR-1.4.0.js',
     '/api/laptopseal/vendor/session',
     '/api/laptopseal/vendor/packages',
@@ -31,6 +33,14 @@ POST_PATHS = frozenset({
     '/api/laptopseal/vendor/auth/request',
     '/api/laptopseal/vendor/auth/verify',
     '/api/laptopseal/vendor/auth/logout',
+    '/api/laptopseal/vendor/link/exchange',    # trades the link's token for a one-package session
+    '/api/laptopseal/vendor/resend',           # "email me my key and link again"
+})
+# Anything that can lead to an email must name the one approved test address.
+EMAIL_CHECKED_PATHS = frozenset({
+    '/api/laptopseal/vendor/auth/request',
+    '/api/laptopseal/vendor/auth/verify',
+    '/api/laptopseal/vendor/resend',
 })
 
 
@@ -103,8 +113,7 @@ class PhoneGateway(BaseHTTPRequestHandler):
                 self._reject(413)
                 return
             body = self.rfile.read(int(length))
-            if self.path in ('/api/laptopseal/vendor/auth/request',
-                             '/api/laptopseal/vendor/auth/verify'):
+            if self.path in EMAIL_CHECKED_PATHS:
                 try:
                     email = json.loads(body).get('email', '').strip().lower()
                 except (ValueError, AttributeError, TypeError):
