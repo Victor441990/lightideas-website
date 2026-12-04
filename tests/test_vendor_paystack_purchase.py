@@ -414,6 +414,42 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         self.assertTrue(again.json['success'])
         self.assertEqual(again.json['devices_used'], 1)
 
+    def test_after_the_30_days_the_same_laptop_and_the_same_key_are_refused_by_the_real_endpoints(self):
+        package = self.paid_package('basic')                      # a real purchase through the checkout code
+        key = self.key_of(package)
+        expires_at = self.db.ls_vendor_packages.find_one({'_id': package['_id']})['expires_at']
+        # Day 0: the laptop activates normally.
+        self.assertTrue(self.activate(key, self.HARDWARE_A).json['success'])
+        self.assertTrue(self.license_check(key, self.HARDWARE_A)['valid'])
+
+        real_now = vendor_access.utcnow
+
+        def days_later(days):                                     # move the website's clock forward
+            return patch.object(vendor_access, 'utcnow',
+                                lambda: real_now() + dt.timedelta(days=days))
+
+        # Day 29, still inside the window: the same laptop is fine, and typing the key again is free.
+        with days_later(29):
+            self.assertTrue(self.license_check(key, self.HARDWARE_A)['valid'])
+            retyped = self.activate(key, self.HARDWARE_A)
+            self.assertTrue(retyped.json['success'])
+            self.assertEqual(retyped.json['devices_used'], 1)
+
+        # Once the 30 days have passed, BOTH things the desktop app does are refused.
+        for days in (30, 31, 90):
+            with days_later(days):
+                status = self.license_check(key, self.HARDWARE_A)          # what runs every time the app starts
+                self.assertFalse(status['valid'], days)
+                self.assertEqual(status['error'], 'License expired', days)
+                for typed in (key, key.lower().replace('-', ' ')):          # the person types the key in again
+                    refused = self.activate(typed, self.HARDWARE_A)
+                    self.assertFalse(refused.json['success'], days)
+                    self.assertEqual(refused.json['error'], 'This key has expired.', days)
+
+        after = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        self.assertEqual(after['expires_at'], expires_at)                   # refusing did not extend anything
+        self.assertEqual(after['allocated_count'], 1)                       # and did not use or free a slot
+
     def test_a_second_laptop_cannot_use_the_same_key_and_is_told_why(self):
         package = self.paid_package('basic')
         key = self.key_of(package)

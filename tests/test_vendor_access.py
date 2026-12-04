@@ -293,6 +293,59 @@ class LicenseCheckTests(AccessBase):
         self.assertEqual(self.check(access.generate_key(), LAPTOP_A), {'valid': False, 'tier': 'free'})
 
 
+class ExpiredKeyOnTheSameLaptopTests(AccessBase):
+    """The question: after the package's 30 days are over, is the SAME laptop with the SAME key refused?"""
+
+    def test_the_same_laptop_and_the_same_key_work_up_to_the_last_second_and_are_refused_from_then_on(self):
+        package, key = self.package(max_devices=5, days=30)         # bought at NOW, expires NOW + 30 days
+        expiry = NOW + dt.timedelta(days=30)
+        self.assertEqual(self.fresh(package)['expires_at'], expiry)
+        self.redeem(key, LAPTOP_A)                                    # activated on day 0
+        before = self.fresh(package)
+
+        one_second_before = expiry - dt.timedelta(seconds=1)
+        self.assertTrue(access.key_license_status(self.db, key, LAPTOP_A, now=one_second_before)['valid'])
+        again = access.redeem_key(self.db, key, LAPTOP_A, now=one_second_before, transaction_runner=RUN_INLINE)
+        self.assertFalse(again['new_slot'])                           # same laptop, still fine, no extra slot
+
+        for label, moment in (('exactly at expiry', expiry),
+                              ('one second after', expiry + dt.timedelta(seconds=1)),
+                              ('day 31', NOW + dt.timedelta(days=31)),
+                              ('a year later', NOW + dt.timedelta(days=365))):
+            status = access.key_license_status(self.db, key, LAPTOP_A, now=moment)
+            self.assertFalse(status['valid'], label)
+            self.assertEqual(status['error'], 'License expired', label)
+            for typed in (key, key.lower(), key.replace('-', ''), '  ' + key + '  '):   # however it is typed
+                with self.assertRaises(access.KeyRefused, msg=label) as refused:
+                    access.redeem_key(self.db, typed, LAPTOP_A, now=moment, transaction_runner=RUN_INLINE)
+                self.assertEqual(refused.exception.reason, 'expired', label)
+
+        after = self.fresh(package)                                   # refusing changed nothing
+        self.assertEqual(after['allocated_count'], before['allocated_count'])
+        self.assertEqual(after['key_device_hash'], before['key_device_hash'])
+        self.assertEqual(after['expires_at'], before['expires_at'])   # and certainly did not extend the window
+
+    def test_a_different_laptop_is_also_refused_after_expiry_and_told_it_is_expired(self):
+        package, key = self.package(days=30)
+        self.redeem(key, LAPTOP_A)
+        during = NOW + dt.timedelta(days=10)
+        with self.assertRaises(access.KeyRefused) as other:
+            access.redeem_key(self.db, key, LAPTOP_B, now=during, transaction_runner=RUN_INLINE)
+        self.assertEqual(other.exception.reason, 'other_laptop')       # the control: still inside the window
+        late = NOW + dt.timedelta(days=31)
+        with self.assertRaises(access.KeyRefused) as expired:
+            access.redeem_key(self.db, key, LAPTOP_B, now=late, transaction_runner=RUN_INLINE)
+        self.assertEqual(expired.exception.reason, 'expired')
+        self.assertEqual(self.fresh(package)['allocated_count'], 1)
+
+    def test_an_expired_key_is_refused_even_if_it_was_never_used(self):
+        package, key = self.package(days=30)                           # never activated at all
+        late = NOW + dt.timedelta(days=31)
+        with self.assertRaises(access.KeyRefused) as unused:
+            access.redeem_key(self.db, key, LAPTOP_A, now=late, transaction_runner=RUN_INLINE)
+        self.assertEqual(unused.exception.reason, 'expired')
+        self.assertEqual(self.fresh(package)['allocated_count'], 0)
+
 class UnbindTests(AccessBase):
     """Owner-only: giving one laptop's slot back."""
 
