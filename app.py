@@ -2390,8 +2390,12 @@ def guide_alias():
 
 
 # ── LaptopSeal installer + auto-update (hosted permanently on GitHub Releases)
-LAPTOPSEAL_LATEST_VERSION = '1.0.13'
-LAPTOPSEAL_SETUP_URL = 'https://github.com/Victor441990/lightideas-website/releases/download/v1.0.13/LaptopSeal_Setup.exe'
+LAPTOPSEAL_LATEST_VERSION = '1.0.14'
+LAPTOPSEAL_SETUP_URL = 'https://github.com/Victor441990/lightideas-website/releases/download/v1.0.14/LaptopSeal_Setup.exe'
+# Fingerprint and size of EXACTLY that file. The desktop updater refuses to install a download that
+# does not match both. Make them with tools/release_fingerprint.py and change all three lines together.
+LAPTOPSEAL_SETUP_SHA256 = '4331fcb08766cedfc749cdf2a8c7a67572f8fcb4553326b5efbdce77cb5b53e2'
+LAPTOPSEAL_SETUP_SIZE = 83936734
 @app.route('/laptopseal/download')
 def laptopseal_download():
     user_agent = request.headers.get('User-Agent', '').lower()
@@ -2405,7 +2409,9 @@ def laptopseal_version():
     return jsonify({
         'version': LAPTOPSEAL_LATEST_VERSION,
         'url':     LAPTOPSEAL_SETUP_URL,
-        'notes':   "Adds Activate with QR Code for vendor packages. Existing license keys keep working. Sign in on your phone, scan the laptop's QR and approve."
+        'sha256':  LAPTOPSEAL_SETUP_SHA256,
+        'size':    LAPTOPSEAL_SETUP_SIZE,
+        'notes':   "Faster, safer updates: a live progress bar with Cancel and Retry, and the download is checked before it installs. Updating now also works on laptops without a license."
     })
 
 from laptopseal_vendor_api import register_vendor_api

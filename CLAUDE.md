@@ -93,7 +93,14 @@ locks together at expiry.
 
 1. Build the installer in the desktop project
 2. Publish a GitHub release **first** (tag `vX.Y.Z`, attach `LaptopSeal_Setup.exe`, mark **Latest**)
-3. **Then** bump `LAPTOPSEAL_LATEST_VERSION` + `LAPTOPSEAL_SETUP_URL` + `notes` here and push
+3. Run `python tools/release_fingerprint.py "<path to LaptopSeal_Setup.exe>" --check-url "<the GitHub release asset URL>"` —
+   it prints the installer's SHA-256 and size and confirms the published copy is byte-for-byte the same file
+   (`--check-live` goes through the website's own link, which only serves the new file *after* step 4)
+4. **Then** bump `LAPTOPSEAL_LATEST_VERSION` + `LAPTOPSEAL_SETUP_URL` + `LAPTOPSEAL_SETUP_SHA256` +
+   `LAPTOPSEAL_SETUP_SIZE` + `notes` here and push. **Always change the fingerprint and size with the
+   URL** — from 1.0.14 on, the desktop updater refuses an installer that doesn't match them, so a stale
+   fingerprint stops every laptop from updating.
+5. After Render redeploys, run the same command with `--check-live` as the final confirmation
 
 Doing it in the other order points every laptop at a download that doesn't exist yet.
 

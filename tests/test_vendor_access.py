@@ -19,7 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import laptopseal_vendor_access as access  # noqa: E402
 from laptopseal_vendor import ensure_vendor_indexes  # noqa: E402
 
-NOW = dt.datetime(2026, 12, 4, 12, 0)
+# The real current time: the in-memory database drops expired activation challenges using the real clock,
+# so a fixed date goes stale (it broke the unbind tests once the real date passed it).
+NOW = dt.datetime.utcnow().replace(microsecond=0)
 LAPTOP_A, LAPTOP_B, LAPTOP_C = 'a' * 32, 'b' * 32, 'c' * 32
 RUN_INLINE = lambda callback: callback(None)          # the in-memory database has no sessions
 
