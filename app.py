@@ -628,6 +628,63 @@ def delete_product(product_id):
     get_products_col().delete_one({'_id': ObjectId(product_id)})
     return jsonify({'success': True})
 
+# ── Cloudinary errors: never show or log a credential ─────────────────────────
+# Cloudinary's own error text can contain the API key the server sent ("Invalid api_key <value>"). If the
+# wrong setting is saved (for example the secret in the key's place), that text would put a secret on screen
+# and into the logs. Everything below shows a safe, plain message instead and never echoes the value.
+_CLOUDINARY_KEY_PATTERN = re.compile(r'\d{15}')
+
+
+def _cloudinary_safe_error(error):
+    text = str(error)
+    for value in (os.environ.get('CLOUDINARY_API_SECRET'), os.environ.get('CLOUDINARY_API_KEY')):
+        if value and len(value) >= 8:
+            text = text.replace(value, '[hidden]')
+    lowered = text.lower()
+    if 'api_key' in lowered:
+        return ('Cloudinary rejected the website\'s API key. The CLOUDINARY_API_KEY setting on Render is wrong '
+                'or does not match the CLOUDINARY_API_SECRET setting. Open /api/admin/cloudinary_check for details.')
+    if 'signature' in lowered:
+        return ('Cloudinary rejected the website\'s API secret. The CLOUDINARY_API_SECRET setting on Render does '
+                'not match the API key. Open /api/admin/cloudinary_check for details.')
+    return text[:300]
+
+
+@app.route('/api/admin/cloudinary_check', methods=['GET'])
+def cloudinary_check():
+    """Admin-only: is the photo/video storage login set up correctly? Never shows any key or secret."""
+    if not session.get('admin_logged_in'):
+        return jsonify({'success': False}), 401
+    key = os.environ.get('CLOUDINARY_API_KEY') or ''
+    secret = os.environ.get('CLOUDINARY_API_SECRET') or ''
+    problems = []
+    if not os.environ.get('CLOUDINARY_CLOUD_NAME'):
+        problems.append('CLOUDINARY_CLOUD_NAME is not set on Render.')
+    if not key:
+        problems.append('CLOUDINARY_API_KEY is not set on Render.')
+    elif not _CLOUDINARY_KEY_PATTERN.fullmatch(key):
+        problems.append('CLOUDINARY_API_KEY is not a 15-digit number (it has %d characters%s). It should be the short '
+                        'API Key from Cloudinary, not the long API Secret.'
+                        % (len(key), ' and contains letters' if re.search(r'[A-Za-z]', key) else ''))
+    if not secret:
+        problems.append('CLOUDINARY_API_SECRET is not set on Render.')
+    elif _CLOUDINARY_KEY_PATTERN.fullmatch(secret):
+        problems.append('CLOUDINARY_API_SECRET looks like a 15-digit key. It should be the long API Secret.')
+    connection = 'not tried'
+    if not problems:
+        try:
+            cloudinary.api.ping()
+            connection = 'ok'
+        except Exception as error:
+            connection = 'failed: ' + _cloudinary_safe_error(error)
+            problems.append('Cloudinary did not accept the saved key and secret together.')
+    ok = not problems and connection == 'ok'
+    return jsonify({'success': ok, 'cloud_name_set': bool(os.environ.get('CLOUDINARY_CLOUD_NAME')),
+                    'api_key_set': bool(key), 'api_key_is_15_digits': bool(_CLOUDINARY_KEY_PATTERN.fullmatch(key)),
+                    'api_secret_set': bool(secret), 'connection': connection, 'problems': problems,
+                    'message': 'Photo and video storage is working.' if ok else ' '.join(problems)})
+
+
 # ── API: Upload image to Cloudinary
 @app.route('/api/upload_image', methods=['POST'])
 def upload_image():
@@ -643,8 +700,9 @@ def upload_image():
         )
         return jsonify({'success': True, 'url': result['secure_url']})
     except Exception as e:
-        app.logger.error(f'Cloudinary upload failed: {e}')
-        return jsonify({'success': False, 'error': str(e)}), 500
+        message = _cloudinary_safe_error(e)
+        app.logger.error(f'Cloudinary upload failed: {message}')
+        return jsonify({'success': False, 'error': message}), 500
 
 # ── API: Upload hero photo/video to Cloudinary
 @app.route('/api/upload_media', methods=['POST'])
@@ -679,8 +737,9 @@ def upload_media():
             result = cloudinary.uploader.upload(file, folder='lightideas-hero', resource_type='image')
         return jsonify({'success': True, 'url': result['secure_url']})
     except Exception as e:
-        app.logger.error(f'Hero media upload failed: {e}')
-        return jsonify({'success': False, 'error': str(e)}), 500
+        message = _cloudinary_safe_error(e)
+        app.logger.error(f'Hero media upload failed: {message}')
+        return jsonify({'success': False, 'error': message}), 500
 
 # ── One-time setup: unsigned Cloudinary presets so PRODUCT and AD videos
 # upload straight from the admin's browser to Cloudinary, skipping our own
@@ -716,8 +775,9 @@ def setup_video_preset():
             if 'already' in msg or '409' in msg:
                 messages.append(f'{preset_name}: already exists.')
             else:
-                app.logger.error(f'Video preset setup failed for {preset_name}: {e}')
-                return jsonify({'success': False, 'error': str(e)}), 500
+                message = _cloudinary_safe_error(e)
+                app.logger.error(f'Video preset setup failed for {preset_name}: {message}')
+                return jsonify({'success': False, 'error': message}), 500
     return jsonify({'success': True, 'message': ' Video uploads are ready to use. ' + ' '.join(messages)})
 
 # ── API: Get hero media (photos + videos for the homepage slider)
