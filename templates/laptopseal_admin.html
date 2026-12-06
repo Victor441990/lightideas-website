@@ -127,10 +127,10 @@
 
 <div class="panel owner-control">
     <div class="panel-title">Vendor Packages: unbind a laptop</div>
-    <p>Look up a package by the buyer's email, the Paystack purchase reference or the package id. To give a laptop's slot back (for example after its hardware fingerprint changed), use <b>Unbind</b>. The laptop stops working at its next online check, the slot becomes free, and a key tied to that laptop is released so the same key (or a QR scan) can activate the replacement. Keys and links are never shown here.</p>
+    <p>Look up a package by the buyer's email, the Paystack purchase reference or the package id. To give a laptop's slot back (for example after its hardware fingerprint changed), use <b>Unbind</b>. The laptop stops working at its next online check, the slot becomes free, and a key tied to that laptop is released so the same key (or a QR scan) can activate the replacement. Keys and links are never shown here. If a key or link has leaked, use <b>New key</b> / <b>New link</b> on that package: the old one stops working at once.</p>
     <input id="vpQuery" type="text" autocomplete="off" spellcheck="false" placeholder="Buyer email, purchase reference or package id">
     <button type="button" onclick="findVendorPackages()">Find packages</button>
-    <input id="vpAdminPassword" type="password" autocomplete="current-password" placeholder="Admin password (needed to unbind)">
+    <input id="vpAdminPassword" type="password" autocomplete="current-password" placeholder="Admin password (needed to unbind or renew)">
     <p id="vpMessage" role="status"></p>
     <div id="vpResults"></div>
 </div>
@@ -219,6 +219,7 @@ function renderVendorPackage(box, p) {
         row.appendChild(button);
         card.appendChild(row);
     }
+    if (p.status === 'active') renderRegenerateRow(card, p);
     box.appendChild(card);
 }
 async function unbindVendorDevice(p, a) {
@@ -234,6 +235,61 @@ async function unbindVendorDevice(p, a) {
         const outcome = data.success ? ('Unbound. ' + data.remaining_slots + ' slot(s) free now.'
             + (data.key_released ? ' The key is free to use on a new laptop.' : '')) : (data.error || 'Could not unbind.');
         if (data.success) await findVendorPackages();      // refresh the list first, then say what happened
+        vpSay(outcome);
+    } catch (_) {
+        vpSay('Connection failed. Try again.');
+    } finally {
+        document.getElementById('vpAdminPassword').value = '';
+    }
+}
+function renderRegenerateRow(card, p) {
+    const row = document.createElement('div');
+    row.style.cssText = 'margin-top:12px;padding-top:10px;border-top:1px solid #333;';
+    vpLine(row, 'Leaked? Make new access. The old one stops working at once.').style.color = '#999';
+    const controls = document.createElement('div');
+    controls.style.cssText = 'display:flex;gap:10px;align-items:center;margin-top:8px;flex-wrap:wrap;';
+    const label = document.createElement('label');
+    label.style.cssText = 'color:#999;font-size:0.85em;display:flex;gap:6px;align-items:center;';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    label.appendChild(box);
+    label.appendChild(document.createTextNode(' Also email the buyer the new access'));
+    for (const [text, what] of [['New key', {key: true}], ['New link', {link: true}], ['New key + link', {key: true, link: true}]]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'revoke';
+        button.textContent = text;
+        button.addEventListener('click', () => regenerateVendorAccess(p, what, box.checked));
+        controls.appendChild(button);
+    }
+    controls.appendChild(label);
+    row.appendChild(controls);
+    card.appendChild(row);
+}
+function regenerateWarning(p, what) {
+    const parts = [];
+    if (what.key) parts.push('The OLD KEY stops working at once. The laptop that used it stops working at its next online check until the new key is typed into it.');
+    if (what.link) parts.push('The OLD LINK stops working at once and any phone sign-in made with it is ended. Laptops that are already activated are not affected.');
+    parts.push('Laptops already activated keep their slot: use Unbind for any laptop you do not recognise.');
+    return 'Make new ' + (what.key && what.link ? 'key AND link' : what.key ? 'key' : 'link') + ' for this ' + p.plan_id + ' package (' + p.email + ')?\n\n' + parts.join('\n\n');
+}
+async function regenerateVendorAccess(p, what, emailBuyer) {
+    const password = document.getElementById('vpAdminPassword').value;
+    if (!password) { vpSay('Enter your admin password first.'); return; }
+    if (!window.confirm(regenerateWarning(p, what))) return;
+    try {
+        const res = await fetch('/api/laptopseal/vendor-packages/regenerate', {
+            method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSRF-Token': adminCsrfToken},
+            body: JSON.stringify({package_id: p.id, key: !!what.key, link: !!what.link, send_email: !!emailBuyer, admin_password: password})
+        });
+        const data = await res.json();
+        let outcome = data.error || 'Could not make new access.';
+        if (data.success) {
+            outcome = 'New ' + (data.key && data.link ? 'key and link' : data.key ? 'key' : 'link') + ' made. The old one no longer works.'
+                + (data.link ? ' ' + data.sessions_revoked + ' phone sign-in(s) ended.' : '')
+                + (data.emailed ? ' The buyer was emailed.' : ' The buyer has NOT been emailed yet: tick the email box next time, or they can use "Already paid? Resend my access" on the website.');
+            await findVendorPackages();                    // refresh the list first, then say what happened
+        }
         vpSay(outcome);
     } catch (_) {
         vpSay('Connection failed. Try again.');

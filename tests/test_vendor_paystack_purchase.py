@@ -798,6 +798,186 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         block = page[page.index('function vpSay'):page.index('async function revokeOwnerKey')]
         self.assertNotIn('innerHTML', block)                    # customer data is shown as text only
 
+    # --- owner-only: make a new key and/or link ---
+
+    def renew(self, package_id, password='synthetic-admin-password', csrf=True, **body):
+        headers = {'X-CSRF-Token': self.ADMIN_CSRF} if csrf else {}
+        payload = {'package_id': package_id, 'admin_password': password}
+        payload.update(body)
+        with patch.object(self.backend, 'VENDOR_TRANSACTION_RUNNER', lambda callback: callback(None)):
+            return self.client.post('/api/laptopseal/vendor-packages/regenerate', headers=headers, json=payload)
+
+    def test_making_new_access_needs_the_admin_login_the_security_token_and_the_password_again(self):
+        package = self.paid_package('basic')
+        before = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        self.assertEqual(self.renew(package['_id'], key=True).status_code, 401)               # not logged in
+        token = self.link_of(package)
+        self.client.post('/api/laptopseal/vendor/link/exchange', json={'token': token})       # a buyer's own session
+        self.assertEqual(self.renew(package['_id'], key=True, link=True).status_code, 401)
+        self.as_admin()
+        with self.admin_password():
+            self.assertEqual(self.renew(package['_id'], csrf=False, key=True).status_code, 400)
+            self.assertEqual(self.renew(package['_id'], password='wrong', key=True).status_code, 403)
+            self.assertEqual(self.renew(package['_id'], password='', key=True).status_code, 403)
+            cross = self.client.post('/api/laptopseal/vendor-packages/regenerate',
+                                     headers={'X-CSRF-Token': self.ADMIN_CSRF, 'Sec-Fetch-Site': 'cross-site'},
+                                     json={'package_id': package['_id'], 'key': True,
+                                           'admin_password': 'synthetic-admin-password'})
+            self.assertEqual(cross.status_code, 403)
+        self.assertEqual(self.db.ls_vendor_packages.find_one({'_id': package['_id']}), before)    # nothing changed
+
+    def test_the_route_checks_the_admin_login_itself_not_only_through_the_shared_guard(self):
+        # Two independent layers: the shared before-request guard AND the route's own check. Switch the
+        # shared guard off for this one request and a logged-out caller must STILL be refused.
+        package = self.paid_package('basic')
+        before = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        with patch.object(self.backend, 'ADMIN_WRITE_ENDPOINTS', set()):
+            reply = self.client.post('/api/laptopseal/vendor-packages/regenerate', headers={'X-CSRF-Token': self.ADMIN_CSRF},
+                                     json={'package_id': package['_id'], 'key': True, 'admin_password': 'synthetic-admin-password'})
+        self.assertEqual(reply.status_code, 401)
+        self.assertEqual(self.db.ls_vendor_packages.find_one({'_id': package['_id']}), before)
+
+    def test_it_must_be_told_clearly_what_to_renew(self):
+        package = self.paid_package('basic')
+        self.as_admin()
+        with self.admin_password():
+            for body in ({}, {'key': False, 'link': False}, {'key': 'true'}, {'link': 1}, {'key': None}):
+                self.assertEqual(self.renew(package['_id'], **body).status_code, 400, body)
+            self.assertEqual(self.renew('', key=True).status_code, 400)
+            self.assertEqual(self.renew(None, key=True).status_code, 400)
+            self.assertEqual(self.renew(['x'], key=True).status_code, 400)
+        self.assertEqual(self.db.ls_license_audit.count_documents({'event': 'vendor_access_regenerated'}), 0)
+
+    def test_a_new_key_switches_off_the_old_one_and_the_new_one_works(self):
+        package = self.paid_package('basic')
+        old_key = self.key_of(package)
+        self.assertTrue(self.activate(old_key, self.HARDWARE_A).json['success'])
+        self.assertTrue(self.license_check(old_key, self.HARDWARE_A)['valid'])
+        self.as_admin()
+        with self.admin_password():
+            done = self.renew(package['_id'], key=True)
+        self.assertEqual(done.status_code, 200, done.json)
+        self.assertEqual((done.json['success'], done.json['key'], done.json['link'], done.json['emailed']),
+                         (True, True, False, False))
+        new_key = self.key_of(self.db.ls_vendor_packages.find_one({'_id': package['_id']}))
+        self.assertNotEqual(new_key, old_key)
+        self.assertFalse(self.license_check(old_key, self.HARDWARE_A)['valid'])               # the leaked key is dead
+        self.assertFalse(self.activate(old_key, self.HARDWARE_B).json['success'])
+        self.assertTrue(self.activate(new_key, self.HARDWARE_A).json['success'])               # the owner of the laptop re-enters it
+        self.assertTrue(self.license_check(new_key, self.HARDWARE_A)['valid'])
+        self.assertEqual(self.db.ls_vendor_packages.find_one({'_id': package['_id']})['allocated_count'], 1)
+        entry = self.db.ls_license_audit.find_one({'event': 'vendor_access_regenerated'})
+        for secret in (old_key, new_key, 'synthetic-admin-password'):
+            self.assertNotIn(secret, repr(entry))
+
+    def test_a_new_link_kills_the_old_link_and_any_phone_sign_in_it_made(self):
+        package = self.paid_package('basic')
+        old_token = self.link_of(package)
+        phone = self.backend.app.test_client()
+        self.assertEqual(phone.post('/api/laptopseal/vendor/link/exchange', json={'token': old_token}).status_code, 200)
+        self.assertEqual(phone.get('/api/laptopseal/vendor/session').status_code, 200)         # signed in with the old link
+        self.as_admin()
+        with self.admin_password():
+            done = self.renew(package['_id'], link=True)
+        self.assertEqual(done.status_code, 200, done.json)
+        self.assertEqual((done.json['link'], done.json['key'], done.json['sessions_revoked']), (True, False, 1))
+        self.assertEqual(phone.get('/api/laptopseal/vendor/session').status_code, 401)         # that sign-in is over
+        stranger = self.backend.app.test_client()
+        self.assertEqual(stranger.post('/api/laptopseal/vendor/link/exchange', json={'token': old_token}).status_code, 404)
+        new_token = self.link_of(self.db.ls_vendor_packages.find_one({'_id': package['_id']}))
+        self.assertNotEqual(new_token, old_token)
+        self.assertEqual(stranger.post('/api/laptopseal/vendor/link/exchange', json={'token': new_token}).status_code, 200)
+        key = self.key_of(package)
+        self.assertTrue(self.activate(key, self.HARDWARE_A).json['success'])                   # the key was not touched
+
+    def test_the_response_never_contains_the_new_key_or_link_or_any_hash(self):
+        package = self.paid_package('basic')
+        self.as_admin()
+        with self.admin_password():
+            done = self.renew(package['_id'], key=True, link=True)
+        fresh = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        text = done.get_data(as_text=True)
+        for secret in (self.key_of(fresh), vendor_access.canonical_key(self.key_of(fresh)), self.link_of(fresh),
+                       fresh['key_hash'], fresh['link_hash'], fresh['key_encrypted'], fresh['link_encrypted'],
+                       self.key_of(package), self.link_of(package)):
+            self.assertNotIn(secret, text)
+        self.assertEqual(set(done.json), {'success', 'key', 'link', 'sessions_revoked', 'emailed'})
+
+    def test_emailing_the_buyer_sends_the_NEW_access_only_when_asked_and_only_to_the_buyer(self):
+        package = self.paid_package('basic')
+        old_key = self.key_of(package)
+        self.as_admin()
+        with self.admin_password(), patch.object(self.backend, '_send_vendor_package_email', return_value=True) as send:
+            quiet = self.renew(package['_id'], key=True)                                        # not asked: no email
+            self.assertEqual((quiet.json['emailed'], send.call_count), (False, 0))
+            loud = self.renew(package['_id'], key=True, link=True, send_email=True)
+        self.assertEqual((loud.status_code, loud.json['emailed']), (200, True))
+        self.assertEqual(send.call_count, 1)
+        sent_package, sent_to = send.call_args.args
+        self.assertEqual(sent_to, EMAIL)
+        self.assertEqual(send.call_args.kwargs, {'resent': True})
+        fresh = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        self.assertEqual(self.key_of(sent_package), self.key_of(fresh))                         # the email carries the new key
+        self.assertNotEqual(self.key_of(sent_package), old_key)
+        self.assertEqual(fresh['access_email_count'], 1)                                        # and is recorded as sent
+        for truthy in ('yes', 1, 'true'):
+            with self.admin_password(), patch.object(self.backend, '_send_vendor_package_email', return_value=True) as again:
+                self.renew(package['_id'], key=True, send_email=truthy)
+            self.assertEqual(again.call_count, 0, truthy)                                       # only a real true counts
+
+    def test_a_failed_email_does_not_undo_the_renewal_and_says_so(self):
+        package = self.paid_package('basic')
+        self.as_admin()
+        with self.admin_password(), patch.object(self.backend, '_send_vendor_package_email', side_effect=RuntimeError('mail down')):
+            done = self.renew(package['_id'], key=True, send_email=True)
+        self.assertEqual((done.status_code, done.json['success'], done.json['emailed']), (200, True, False))
+        fresh = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        self.assertNotEqual(self.key_of(fresh), self.key_of(package))                           # the renewal stood
+        self.assertNotIn('access_emailed_at', fresh)
+
+    def test_expired_revoked_and_unknown_packages_are_refused_and_nothing_changes(self):
+        expired, revoked = self.paid_package('single'), self.paid_package('single')
+        self.db.ls_vendor_packages.update_one({'_id': expired['_id']}, {'$set': {
+            'expires_at': dt.datetime.utcnow() - dt.timedelta(days=1)}})
+        self.db.ls_vendor_packages.update_one({'_id': revoked['_id']}, {'$set': {'status': 'revoked'}})
+        snapshot = {p['_id']: p for p in self.db.ls_vendor_packages.find({})}
+        self.as_admin()
+        with self.admin_password():
+            self.assertEqual(self.renew(expired['_id'], key=True).status_code, 409)
+            self.assertEqual(self.renew(revoked['_id'], link=True).status_code, 409)
+            self.assertEqual(self.renew('no-such-package', key=True).status_code, 404)
+        self.assertEqual({p['_id']: p for p in self.db.ls_vendor_packages.find({})}, snapshot)
+
+    def test_it_refuses_politely_when_secure_delivery_is_not_configured(self):
+        package = self.paid_package('basic')
+        before = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        self.as_admin()
+        with self.admin_password(), patch.dict(os.environ, {'LAPTOPSEAL_DELIVERY_KEY': ''}):
+            self.assertEqual(self.renew(package['_id'], key=True).status_code, 503)
+        self.assertEqual(self.db.ls_vendor_packages.find_one({'_id': package['_id']}), before)
+
+    def test_after_renewing_the_overview_says_the_buyer_has_not_been_sent_the_new_access(self):
+        package = self.go_live(self.paid_package('basic'))
+        self.db.ls_vendor_packages.update_one({'_id': package['_id']}, {'$set': {
+            'access_emailed_at': dt.datetime.utcnow(), 'access_email_count': 2, 'delivery_status': 'sent'}})
+        self.as_admin()
+        row = self.client.get('/api/laptopseal/vendor-packages/overview').json['packages'][0]
+        self.assertEqual(row['email_code'], 'sent')
+        with self.admin_password():
+            self.assertEqual(self.renew(package['_id'], key=True).status_code, 200)
+        row = self.client.get('/api/laptopseal/vendor-packages/overview').json['packages'][0]
+        self.assertEqual((row['email_code'], row['email_label']), ('not_emailed', 'Created, not emailed yet'))
+
+    def test_the_admin_page_has_the_renew_buttons_with_a_plain_warning_and_shows_text_only(self):
+        self.as_admin()
+        page = self.client.get('/victor-admin/laptopseal').get_data(as_text=True)
+        for text in ('New key', 'New link', 'New key + link', 'Also email the buyer the new access',
+                     '/api/laptopseal/vendor-packages/regenerate', 'The OLD KEY stops working at once',
+                     'The OLD LINK stops working at once', 'use Unbind for any laptop you do not recognise'):
+            self.assertIn(text, page)
+        block = page[page.index('function renderRegenerateRow'):page.index('let vendorOverview')]
+        self.assertNotIn('innerHTML', block)
+
     # --- owner-only overview of every vendor package ---
 
     def overview_json(self):

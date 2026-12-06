@@ -379,6 +379,65 @@ def unbind_allocation(db, package_id, allocation_id, *, now=None, transaction_ru
     return _in_transaction(db, work, transaction_runner)
 
 
+# --- admin: make a new key and/or link --------------------------------------------------
+
+class RegenerateError(Exception):
+    """`reason` is 'not_found' or 'inactive' (expired or revoked: there is nothing left to protect)."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def regenerate_access(db, package_id, *, key=False, link=False, cipher, now=None, transaction_runner=None):
+    """OWNER-ONLY. Replace a package's activation key and/or link, for example after one leaked.
+
+    The old key or link stops working at once, because only the hash of the CURRENT one can find the
+    package. Making a new LINK also ends every phone sign-in that was made with the old link. Making a
+    new KEY starts it untied again: whoever uses the new key first on a laptop that already holds a slot
+    (or takes a free one) ties it. Laptops that are already activated keep their slot; use the unbind
+    tool for any laptop that should not be there. The package is marked "not emailed yet" because the
+    buyer has not been sent the new ones. The key, the link and their hashes are never returned.
+    """
+    if not (key or link):
+        raise ValueError('Choose the key, the link or both.')
+    if cipher is None:
+        raise RuntimeError('Secure key delivery is not configured.')
+    now = _stored(now or utcnow())
+    fields = {}
+    if key:
+        fields.update(new_key_fields(cipher))
+    if link:
+        fields.update(new_link_fields(cipher))
+
+    def work(session):
+        opts = {'session': session} if session is not None else {}
+        package = db.ls_vendor_packages.find_one({'_id': package_id}, **opts)
+        if not package:
+            raise RegenerateError('not_found')
+        if package.get('status') != 'active' or package['expires_at'] <= now:
+            raise RegenerateError('inactive')
+        updated = db.ls_vendor_packages.update_one(
+            {'_id': package_id, 'status': 'active'},
+            {'$set': fields, '$unset': {'access_emailed_at': '', 'access_email_count': ''}}, **opts)
+        if updated.modified_count != 1:
+            raise RegenerateError('inactive')
+        revoked = 0
+        if link:
+            revoked = db.ls_vendor_sessions.update_many(
+                {'package_scope': package_id, 'revoked_at': {'$exists': False}},
+                {'$set': {'revoked_at': now}}, **opts).modified_count
+        db.ls_license_audit.insert_one({
+            'event': 'vendor_access_regenerated', 'package_id': package_id, 'key': bool(key), 'link': bool(link),
+            'sessions_revoked': revoked,
+            'old_key_hint': (package.get('key_hash') or '')[:10] if key else None,   # a hash prefix, not a secret
+            'old_link_hint': (package.get('link_hash') or '')[:10] if link else None,
+            'created_at': now, 'actor': 'authenticated_admin'}, **opts)
+        return {'key': bool(key), 'link': bool(link), 'sessions_revoked': revoked}
+
+    return _in_transaction(db, work, transaction_runner)
+
+
 def admin_package_view(db, package):
     """What the owner sees about a package. Never the key, the link or any secret."""
     identity = db.ls_vendor_identities.find_one({'_id': package['vendor_id']}) or {}

@@ -48,7 +48,7 @@ ADMIN_WRITE_ENDPOINTS = {
     'delete_announcement', 'send_bulk_email', 'laptopcare_add_manual',
     'laptopcare_mark_used', 'admin_logout', 'biztrack_export',
     'revoke_laptopseal_license', 'owner_master_key_admin',
-    'revoke_owner_master_key', 'vendor_unbind_device',
+    'revoke_owner_master_key', 'vendor_unbind_device', 'vendor_regenerate_access',
 }
 
 
@@ -2488,6 +2488,47 @@ def vendor_unbind_device():
     except Exception:
         return jsonify({'success': False, 'error': 'Unbinding is temporarily unavailable.'}), 503
     return jsonify({'success': True, **result})
+
+
+@app.route('/api/laptopseal/vendor-packages/regenerate', methods=['POST'])
+def vendor_regenerate_access():
+    """OWNER-ONLY: make a new activation key and/or link for one package, so a leaked one stops working.
+    Needs the admin session, the admin security token and the admin password again, like Unbind.
+    It never returns the new key or link; the buyer gets them by email or "Already paid? Resend"."""
+    if not session.get('admin_logged_in'):
+        return jsonify({'success': False, 'error': 'Unauthorized'}), 401
+    data = request.get_json(silent=True) or {}
+    if not _admin_json_mutation_authenticated(data):
+        return jsonify({'success': False, 'error': 'Administrator re-authentication failed.'}), 403
+    package_id = data.get('package_id')
+    make_key, make_link = data.get('key') is True, data.get('link') is True
+    if not isinstance(package_id, str) or not package_id or not (make_key or make_link):
+        return jsonify({'success': False, 'error': 'Choose a package and the key, the link or both.'}), 400
+    cipher = vendor_access.cipher_from_env()
+    if cipher is None or not vendor_access.access_is_configured():
+        return jsonify({'success': False, 'error': 'Secure key delivery is not configured.'}), 503
+    db = get_db()
+    try:
+        result = vendor_access.regenerate_access(
+            db, package_id, key=make_key, link=make_link, cipher=cipher,
+            transaction_runner=VENDOR_TRANSACTION_RUNNER)
+    except vendor_access.RegenerateError as error:
+        if error.reason == 'inactive':
+            return jsonify({'success': False, 'error': 'This package is expired or revoked, so there is nothing to renew.'}), 409
+        return jsonify({'success': False, 'error': 'Package not found.'}), 404
+    except Exception:
+        return jsonify({'success': False, 'error': 'Could not make new access right now. Check the package before trying again.'}), 503
+    emailed = False
+    if data.get('send_email') is True:
+        try:
+            package = db.ls_vendor_packages.find_one({'_id': package_id})
+            identity = db.ls_vendor_identities.find_one({'_id': package['vendor_id']}) or {}
+            if identity.get('email') and _send_vendor_package_email(package, identity['email'], resent=True):
+                _note_access_email(db, package['_id'])
+                emailed = True
+        except Exception:
+            emailed = False
+    return jsonify({'success': True, **result, 'emailed': emailed})
 
 
 def _activation_link_for(package):

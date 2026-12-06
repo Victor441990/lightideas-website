@@ -608,5 +608,177 @@ class OverviewTests(AccessBase):
         self.assertEqual(issued, sorted(issued, reverse=True))
 
 
+class RegenerateTests(AccessBase):
+    """Owner-only: make a new key and/or link, so a leaked one stops working."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.ls_vendor_identities.insert_one({'_id': 'vendor-1', 'email': 'buyer@example.test',
+                                                 'verified_at': NOW, 'created_at': NOW})
+
+    def with_link(self, **kwargs):
+        package, key = self.package(**kwargs)
+        fields = access.new_link_fields(self.cipher)
+        self.db.ls_vendor_packages.update_one({'_id': package['_id']}, {'$set': fields})
+        package = self.fresh(package)
+        return package, key, access.reveal_link_token(package, self.cipher)
+
+    def regenerate(self, package, **kwargs):
+        return access.regenerate_access(self.db, package['_id'], cipher=self.cipher, now=NOW,
+                                        transaction_runner=RUN_INLINE, **kwargs)
+
+    # -- the key ----------------------------------------------------------------------------
+
+    def test_a_new_key_replaces_the_old_one_which_stops_working_everywhere(self):
+        package, old_key, _ = self.with_link()
+        self.redeem(old_key, LAPTOP_A)                                   # the laptop that used the old key
+        self.assertTrue(access.key_license_status(self.db, old_key, LAPTOP_A, now=NOW)['valid'])
+        result = self.regenerate(package, key=True)
+        self.assertEqual((result['key'], result['link']), (True, False))
+        new_key = access.reveal_key(self.fresh(package), self.cipher)
+        self.assertNotEqual(new_key, old_key)
+        with self.assertRaises(access.KeyRefused) as refused:
+            self.redeem(old_key, LAPTOP_B)
+        self.assertEqual(refused.exception.reason, 'invalid')
+        self.assertFalse(access.key_license_status(self.db, old_key, LAPTOP_A, now=NOW)['valid'])   # switched off
+        self.assertEqual(self.redeem(new_key, LAPTOP_A)['package']['_id'], package['_id'])         # the new one works
+
+    def test_the_new_key_starts_untied_and_the_same_laptop_does_not_take_a_second_slot(self):
+        package, old_key, _ = self.with_link()
+        self.redeem(old_key, LAPTOP_A)
+        self.assertIsNotNone(self.fresh(package)['key_device_hash'])
+        self.regenerate(package, key=True)
+        after = self.fresh(package)
+        self.assertEqual((after['key_device_hash'], after['key_bound_at'], after['allocated_count']), (None, None, 1))
+        again = self.redeem(access.reveal_key(after, self.cipher), LAPTOP_A)
+        self.assertFalse(again['new_slot'])                              # same laptop, same slot
+        self.assertEqual(self.fresh(package)['allocated_count'], 1)
+        self.assertIsNotNone(self.fresh(package)['key_device_hash'])
+
+    def test_regenerating_a_key_leaves_the_link_and_every_laptop_slot_alone(self):
+        package, old_key, token = self.with_link()
+        self.redeem(old_key, LAPTOP_A)
+        slots = list(self.db.ls_vendor_allocations.find({'package_id': package['_id']}))
+        before = self.fresh(package)
+        self.regenerate(package, key=True)
+        after = self.fresh(package)
+        self.assertEqual((after['link_hash'], after['link_encrypted']), (before['link_hash'], before['link_encrypted']))
+        self.assertIsNotNone(access.package_for_link(self.db, token, now=NOW))             # the old link still works
+        self.assertEqual(list(self.db.ls_vendor_allocations.find({'package_id': package['_id']})), slots)
+        self.assertEqual((after['expires_at'], after['plan_id'], after['max_devices']),
+                         (before['expires_at'], before['plan_id'], before['max_devices']))
+
+    # -- the link ---------------------------------------------------------------------------
+
+    def test_a_new_link_replaces_the_old_one_and_leaves_the_key_alone(self):
+        package, key, old_token = self.with_link()
+        before = self.fresh(package)
+        result = self.regenerate(package, link=True)
+        self.assertEqual((result['key'], result['link']), (False, True))
+        after = self.fresh(package)
+        self.assertIsNone(access.package_for_link(self.db, old_token, now=NOW))           # the leaked link is dead
+        new_token = access.reveal_link_token(after, self.cipher)
+        self.assertNotEqual(new_token, old_token)
+        self.assertEqual(access.package_for_link(self.db, new_token, now=NOW)['_id'], package['_id'])
+        self.assertEqual((after['key_hash'], after['key_encrypted']), (before['key_hash'], before['key_encrypted']))
+        self.assertEqual(access.reveal_key(after, self.cipher), key)                       # same key still shown/usable
+
+    def test_a_new_link_ends_phone_sign_ins_made_with_the_old_one_and_nothing_else(self):
+        from laptopseal_vendor_auth import create_vendor_session, get_vendor_session
+        package, _, _ = self.with_link()
+        other, _, _ = self.with_link()
+        scoped, _ = create_vendor_session(self.db, 'vendor-1', package_scope=package['_id'], now=NOW)
+        scoped_two, _ = create_vendor_session(self.db, 'vendor-1', package_scope=package['_id'], now=NOW)
+        other_scoped, _ = create_vendor_session(self.db, 'vendor-1', package_scope=other['_id'], now=NOW)
+        normal, _ = create_vendor_session(self.db, 'vendor-1', now=NOW)                    # the buyer's normal sign-in
+        result = self.regenerate(package, link=True)
+        self.assertEqual(result['sessions_revoked'], 2)
+        self.assertIsNone(get_vendor_session(self.db, scoped, now=NOW))
+        self.assertIsNone(get_vendor_session(self.db, scoped_two, now=NOW))
+        self.assertIsNotNone(get_vendor_session(self.db, other_scoped, now=NOW))           # another package: untouched
+        self.assertIsNotNone(get_vendor_session(self.db, normal, now=NOW))                 # not a link session: untouched
+
+    def test_a_new_key_alone_does_not_end_any_sign_in(self):
+        from laptopseal_vendor_auth import create_vendor_session, get_vendor_session
+        package, _, _ = self.with_link()
+        scoped, _ = create_vendor_session(self.db, 'vendor-1', package_scope=package['_id'], now=NOW)
+        self.assertEqual(self.regenerate(package, key=True)['sessions_revoked'], 0)
+        self.assertIsNotNone(get_vendor_session(self.db, scoped, now=NOW))
+
+    def test_both_at_once(self):
+        package, old_key, old_token = self.with_link()
+        result = self.regenerate(package, key=True, link=True)
+        self.assertEqual((result['key'], result['link']), (True, True))
+        after = self.fresh(package)
+        self.assertNotEqual(access.reveal_key(after, self.cipher), old_key)
+        self.assertNotEqual(access.reveal_link_token(after, self.cipher), old_token)
+        self.assertIsNone(access.package_for_link(self.db, old_token, now=NOW))
+
+    # -- what it records, refuses and never reveals -------------------------------------------------
+
+    def test_the_package_is_marked_not_emailed_because_the_buyer_has_not_been_sent_the_new_ones(self):
+        package, _, _ = self.with_link(delivery_status='sent', access_emailed_at=NOW, access_email_count=3)
+        self.assertEqual(access.access_email_state(self.fresh(package))[0], 'sent')
+        self.regenerate(package, key=True)
+        after = self.fresh(package)
+        self.assertNotIn('access_emailed_at', after)
+        self.assertNotIn('access_email_count', after)
+        self.assertEqual(access.access_email_state(after)[0], 'not_emailed')
+
+    def test_it_refuses_unknown_expired_and_revoked_packages_and_changes_nothing(self):
+        with self.assertRaises(access.RegenerateError) as unknown:
+            access.regenerate_access(self.db, 'no-such-package', key=True, cipher=self.cipher, now=NOW,
+                                     transaction_runner=RUN_INLINE)
+        self.assertEqual(unknown.exception.reason, 'not_found')
+        for label, extra in (('revoked', {'status': 'revoked'}), ('expired', {'days': -1})):
+            package, key, token = self.with_link(**extra)
+            before = self.fresh(package)
+            with self.assertRaises(access.RegenerateError) as refused:
+                self.regenerate(package, key=True, link=True)
+            self.assertEqual(refused.exception.reason, 'inactive', label)
+            self.assertEqual(self.fresh(package), before, label)
+        self.assertEqual(self.db.ls_license_audit.count_documents({'event': 'vendor_access_regenerated'}), 0)
+
+    def test_it_needs_something_to_renew_and_the_secure_delivery_setting(self):
+        package, _, _ = self.with_link()
+        with self.assertRaises(ValueError):
+            self.regenerate(package)
+        with self.assertRaises(RuntimeError):
+            access.regenerate_access(self.db, package['_id'], key=True, cipher=None, now=NOW, transaction_runner=RUN_INLINE)
+
+    def test_the_audit_line_records_what_happened_without_any_secret(self):
+        package, old_key, old_token = self.with_link()
+        before = self.fresh(package)
+        result = self.regenerate(package, key=True, link=True)
+        line = self.db.ls_license_audit.find_one({'event': 'vendor_access_regenerated'})
+        self.assertEqual((line['package_id'], line['key'], line['link'], line['actor']),
+                         (package['_id'], True, True, 'authenticated_admin'))
+        self.assertEqual(line['old_key_hint'], before['key_hash'][:10])
+        text = repr(line) + repr(result)
+        after = self.fresh(package)
+        for secret in (old_key, old_token, access.reveal_key(after, self.cipher), access.reveal_link_token(after, self.cipher),
+                       before['key_hash'], before['link_hash'], after['key_hash'], after['link_hash'],
+                       before['key_encrypted'], after['key_encrypted']):
+            self.assertNotIn(secret, text)
+
+    def test_other_packages_are_never_touched(self):
+        package, _, _ = self.with_link()
+        other, other_key, other_token = self.with_link()
+        before = self.fresh(other)
+        self.regenerate(package, key=True, link=True)
+        self.assertEqual(self.fresh(other), before)
+        self.assertEqual(access.reveal_key(self.fresh(other), self.cipher), other_key)
+
+    def test_the_new_key_and_link_cannot_collide_with_an_existing_one(self):
+        # The database refuses a duplicate hash; many renewals must all succeed regardless.
+        package, _, _ = self.with_link()
+        seen = set()
+        for _ in range(25):
+            self.regenerate(package, key=True, link=True)
+            fresh = self.fresh(package)
+            seen.add((fresh['key_hash'], fresh['link_hash']))
+        self.assertEqual(len(seen), 25)
+
+
 if __name__ == '__main__':
     unittest.main()
