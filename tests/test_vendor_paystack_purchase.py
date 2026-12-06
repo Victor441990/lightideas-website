@@ -67,6 +67,11 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         for name in self.db.list_collection_names():
             self.db[name].delete_many({})
         self.client = self.backend.app.test_client()
+        # The resend email is sent in the background in production; most tests want to look at the result
+        # straight away, so they run it inline. The timing tests below switch this off on purpose.
+        inline = patch.object(self.backend, 'VENDOR_BACKGROUND_RUNNER', lambda job: job())
+        inline.start()
+        self.addCleanup(inline.stop)
 
     def intent(self, plan='single', email=EMAIL, email_confirm=None):
         result = self.client.post('/laptopseal/vendor/initialize_payment',
@@ -685,6 +690,183 @@ class VendorPaystackPurchaseTests(unittest.TestCase):
         self.assertEqual(list(answer.json), ['message'])
 
     # --- owner-only: look up packages and unbind a laptop ---
+
+    # --- "Already paid? Resend my access" answers in the same time whether or not the address has a package ---
+
+    def wait_until(self, condition, timeout=10):
+        import time as _time
+        end = _time.monotonic() + timeout
+        while _time.monotonic() < end:
+            if condition():
+                return True
+            _time.sleep(0.02)
+        self.fail('condition never became true')
+
+    def slow_mail(self, seconds):
+        """A fake email service that takes `seconds` to answer."""
+        import threading as _threading
+        import time as _time
+        sent, lock = [], _threading.Lock()
+
+        def slow(*args, **kwargs):
+            _time.sleep(seconds)
+            with lock:
+                sent.append(args)
+            return True
+        return sent, slow
+
+    def real_background(self):
+        """Use the real background worker and real email settings for this test only."""
+        return (patch.object(self.backend, 'VENDOR_BACKGROUND_RUNNER', None),
+                patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}))
+
+    def test_the_resend_reply_does_not_wait_for_the_email_to_be_sent(self):
+        import time as _time
+        package = self.go_live(self.paid_package('basic'))
+        sent, slow = self.slow_mail(0.8)
+        runner, env = self.real_background()
+        with runner, env, patch.object(self.backend, 'send_brevo_email', side_effect=slow):
+            started = _time.monotonic()
+            answer = self.resend(EMAIL)
+            took = _time.monotonic() - started
+            self.assertEqual(answer.status_code, 202)
+            self.assertLess(took, 0.4, took)                          # the mail call alone takes 0.8 s
+            self.wait_until(lambda: len(sent) == 1)                   # ...and it still goes out afterwards
+            self.wait_until(lambda: 'access_emailed_at' in self.db.ls_vendor_packages.find_one({'_id': package['_id']}))
+        self.assertEqual(self.db.ls_vendor_packages.find_one({'_id': package['_id']})['access_email_count'], 1)
+
+    def test_known_and_unknown_addresses_get_their_reply_in_the_same_time(self):
+        import statistics
+        import time as _time
+        self.go_live(self.paid_package('basic'))
+        sent, slow = self.slow_mail(0.5)
+        known, unknown = [], []
+        runner, env = self.real_background()
+        with runner, env, patch.object(self.backend, 'send_brevo_email', side_effect=slow):
+            for number in range(4):
+                self.db.ls_vendor_auth_counters.delete_many({})       # skip the 60 second pause
+                started = _time.monotonic()
+                self.resend(EMAIL)
+                known.append(_time.monotonic() - started)
+                self.db.ls_vendor_auth_counters.delete_many({})
+                started = _time.monotonic()
+                self.resend('nobody%d@example.test' % number)
+                unknown.append(_time.monotonic() - started)
+            self.wait_until(lambda: len(sent) == 4)                    # every real request did send its email
+        self.assertLess(max(known), 0.3, known)
+        self.assertLess(max(unknown), 0.3, unknown)
+        self.assertLess(abs(statistics.median(known) - statistics.median(unknown)), 0.1, (known, unknown))
+
+    def test_every_active_package_still_gets_its_email_in_the_background(self):
+        first = self.go_live(self.paid_package('basic'))
+        second = self.go_live(self.paid_package('single'))
+        sent, slow = self.slow_mail(0.2)
+        runner, env = self.real_background()
+        with runner, env, patch.object(self.backend, 'send_brevo_email', side_effect=slow):
+            self.assertEqual(self.resend(EMAIL).status_code, 202)
+            self.wait_until(lambda: len(sent) == 2)
+            for package in (first, second):
+                self.wait_until(lambda p=package: 'access_emailed_at' in self.db.ls_vendor_packages.find_one({'_id': p['_id']}))
+
+    def test_a_failure_in_the_background_never_reaches_the_caller_and_later_requests_still_work(self):
+        package = self.go_live(self.paid_package('basic'))
+        runner, env = self.real_background()
+        with runner, env, patch.object(self.backend, 'send_brevo_email', side_effect=[RuntimeError('mail down'), True]) as mail:
+            self.assertEqual(self.resend(EMAIL).status_code, 202)
+            self.wait_until(lambda: mail.call_count == 1)
+            self.assertNotIn('access_emailed_at', self.db.ls_vendor_packages.find_one({'_id': package['_id']}))
+            self.db.ls_vendor_auth_counters.delete_many({})
+            self.assertEqual(self.resend(EMAIL).status_code, 202)     # the worker survived the failure
+            self.wait_until(lambda: 'access_emailed_at' in self.db.ls_vendor_packages.find_one({'_id': package['_id']}))
+
+    def test_an_unexpected_error_inside_the_background_job_is_logged_without_the_address_and_never_escapes(self):
+        # (A failing mail service is handled lower down and just means "not sent". This is a different layer:
+        # something unexpected in the lookup itself, which must be recorded for the owner and nothing more.)
+        package = self.go_live(self.paid_package('basic'))
+        runner, env = self.real_background()
+        with runner, env, self.assertLogs(self.backend.app.logger, level='WARNING') as logged,                 patch.object(self.backend.vendor_access, 'ensure_access', side_effect=RuntimeError('database hiccup')):
+            self.assertEqual(self.resend(EMAIL).status_code, 202)
+            self.wait_until(lambda: len(logged.records) >= 1)
+        self.assertIn('vendor resend job failed', logged.output[0])
+        self.assertNotIn(EMAIL, ' '.join(logged.output))
+        sent, slow = self.slow_mail(0.05)
+        self.db.ls_vendor_auth_counters.delete_many({})
+        with runner, env, patch.object(self.backend, 'send_brevo_email', side_effect=slow):
+            self.assertEqual(self.resend(EMAIL).status_code, 202)       # the worker is still alive afterwards
+            self.wait_until(lambda: 'access_emailed_at' in self.db.ls_vendor_packages.find_one({'_id': package['_id']}))
+
+    def test_the_reply_itself_reads_no_packages_and_sends_nothing(self):
+        # The identity lookup, the package lookup and the email all belong to the background job:
+        # until it runs, a real address and an unknown one have caused exactly the same work.
+        package = self.go_live(self.paid_package('basic'))
+        before = self.db.ls_vendor_packages.find_one({'_id': package['_id']})
+        captured = []
+        with patch.object(self.backend, 'VENDOR_BACKGROUND_RUNNER', captured.append), \
+             patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}), \
+             patch.object(self.backend, 'send_brevo_email', return_value=True) as mail, \
+             patch.object(self.backend.vendor_access, 'ensure_access') as ensure:
+            import mongomock.collection as mc
+            touched = []
+            real_find_one, real_find = mc.Collection.find_one, mc.Collection.find
+
+            def spy_one(collection, *args, **kwargs):
+                touched.append(collection.name)
+                return real_find_one(collection, *args, **kwargs)
+
+            def spy_find(collection, *args, **kwargs):
+                touched.append(collection.name)
+                return real_find(collection, *args, **kwargs)
+            with patch.object(mc.Collection, 'find_one', spy_one), patch.object(mc.Collection, 'find', spy_find):
+                self.resend(EMAIL)
+                self.db.ls_vendor_auth_counters.delete_many({})
+                self.resend('nobody@example.test')
+            self.assertEqual(len(captured), 2)                         # one job each, nothing more
+            self.assertEqual((mail.call_count, ensure.call_count), (0, 0))
+            self.assertNotIn('ls_vendor_identities', touched)          # the buyer lookup is not part of the reply
+            self.assertNotIn('ls_vendor_packages', touched)
+        self.assertEqual(self.db.ls_vendor_packages.find_one({'_id': package['_id']}), before)
+
+    def test_the_background_job_uses_the_site_mode_seen_when_the_request_arrived(self):
+        package = self.go_live(self.paid_package('basic'))              # a production package
+        captured = []
+        with patch.object(self.backend, 'VENDOR_BACKGROUND_RUNNER', captured.append), \
+             patch.dict(os.environ, {'LAPTOPSEAL_TEST_MODE': '0'}):
+            self.resend(EMAIL)                                         # arrived on the real site
+        with patch.object(self.backend.vendor_access, 'ensure_access', wraps=self.backend.vendor_access.ensure_access) as ensure:
+            captured[0]()                                              # runs later, when test mode happens to be '1'
+        self.assertEqual(ensure.call_count, 1)                         # it still looked at production packages
+        self.assertEqual(ensure.call_args.args[1]['_id'], package['_id'])
+
+    def test_the_background_worker_runs_at_most_four_jobs_at_once_and_loses_none(self):
+        import threading as _threading
+        import time as _time
+        lock, state, finished = _threading.Lock(), {'running': 0, 'peak': 0}, []
+
+        def job():
+            with lock:
+                state['running'] += 1
+                state['peak'] = max(state['peak'], state['running'])
+            _time.sleep(0.15)
+            with lock:
+                state['running'] -= 1
+                finished.append(1)
+        with patch.object(self.backend, 'VENDOR_BACKGROUND_RUNNER', None):
+            for _ in range(12):
+                self.backend._run_in_background(job)
+            self.wait_until(lambda: len(finished) == 12)
+        self.assertLessEqual(state['peak'], 4)
+        self.assertGreaterEqual(state['peak'], 2)                      # it really is concurrent
+
+    def test_throttled_and_bad_requests_behave_as_before_with_the_background_worker(self):
+        self.go_live(self.paid_package('basic'))
+        captured = []
+        with patch.object(self.backend, 'VENDOR_BACKGROUND_RUNNER', captured.append):
+            first = self.resend(EMAIL)
+            throttled = self.resend(EMAIL)                              # inside the 60 second pause
+            bad = self.resend('not-an-email')
+        self.assertEqual((first.status_code, throttled.status_code, bad.status_code), (202, 202, 400))
+        self.assertEqual(first.json, throttled.json)                    # the same neutral answer
+        self.assertEqual(len(captured), 1)                              # only the first one did any work
 
     ADMIN_CSRF = 'synthetic-admin-csrf'
 

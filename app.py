@@ -2554,10 +2554,50 @@ RESEND_MESSAGE = ('If a package exists for that email, we have sent its activati
                   'to it again. Check your inbox and spam folder.')
 
 
+VENDOR_BACKGROUND_RUNNER = None          # tests replace this to run the background work inline
+_VENDOR_MAIL_POOL = {'pool': None}
+_VENDOR_MAIL_POOL_LOCK = threading.Lock()
+
+
+def _run_in_background(job):
+    """Run `job` without making the web request wait for it. At most four run at once; the rest queue."""
+    if VENDOR_BACKGROUND_RUNNER is not None:
+        return VENDOR_BACKGROUND_RUNNER(job)
+    from concurrent.futures import ThreadPoolExecutor
+    with _VENDOR_MAIL_POOL_LOCK:
+        if _VENDOR_MAIL_POOL['pool'] is None:
+            _VENDOR_MAIL_POOL['pool'] = ThreadPoolExecutor(max_workers=4, thread_name_prefix='vendor-mail')
+        pool = _VENDOR_MAIL_POOL['pool']
+    pool.submit(job)
+
+
+def _resend_vendor_access_now(email, environment, now):
+    """The slow part of "Already paid? Resend my access": find the buyer's packages and email each one.
+    It runs AFTER the reply has been sent, so how long it takes (a real address means database reads and
+    a mail call, an unknown one means nothing) can never show in the reply time. Never raises."""
+    try:
+        db = get_db()
+        identity = db.ls_vendor_identities.find_one({'email': email})
+        if not identity:
+            return
+        packages = list(db.ls_vendor_packages.find(
+            {'vendor_id': identity['_id'], 'status': 'active', 'environment': environment,
+             'expires_at': {'$gt': now}}).sort('issued_at', -1).limit(3))
+        cipher = vendor_access.cipher_from_env()
+        for package in packages:
+            vendor_access.ensure_access(db, package, cipher)
+            if _send_vendor_package_email(package, email, resent=True):
+                _note_access_email(db, package['_id'])
+    except Exception:
+        app.logger.warning('vendor resend job failed', exc_info=True)      # no address in the message
+
+
 @app.route('/api/laptopseal/vendor/resend', methods=['POST'])
 def vendor_resend_access():
     """Email the SAME key and link again. It never makes new ones for a package that has them,
-    never changes the 30-day window, and answers the same way for every address."""
+    never changes the 30-day window, and answers the same way for every address. Every request does
+    the same work before it answers (check the address, take two rate-limit slots, hand the rest to a
+    background worker), so the reply time does not reveal whether an address has a package."""
     if not request.is_json or not _same_origin_vendor_purchase():
         return jsonify({'error': 'Invalid request.'}), 403
     email = normalize_vendor_email((request.get_json(silent=True) or {}).get('email'))
@@ -2572,17 +2612,8 @@ def vendor_resend_access():
                 and _take_request_slot(db, 'resend-email:' + email,
                                        3, datetime.timedelta(seconds=60), now)):
             return reply                      # throttled looks exactly like everything else
-        identity = db.ls_vendor_identities.find_one({'email': email})
-        if identity:
-            environment = 'test' if os.environ.get('LAPTOPSEAL_TEST_MODE') == '1' else 'production'
-            packages = list(db.ls_vendor_packages.find(
-                {'vendor_id': identity['_id'], 'status': 'active', 'environment': environment,
-                 'expires_at': {'$gt': now}}).sort('issued_at', -1).limit(3))
-            cipher = vendor_access.cipher_from_env()
-            for package in packages:
-                vendor_access.ensure_access(db, package, cipher)
-                if _send_vendor_package_email(package, email, resent=True):
-                    _note_access_email(db, package['_id'])
+        environment = 'test' if os.environ.get('LAPTOPSEAL_TEST_MODE') == '1' else 'production'
+        _run_in_background(lambda: _resend_vendor_access_now(email, environment, now))
     except Exception:
         pass                                  # the caller is never told what happened inside
     return reply
