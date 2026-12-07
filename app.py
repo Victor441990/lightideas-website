@@ -1202,7 +1202,7 @@ def click_analytics():
 _ANALYTICS_STATE = {'indexed': False}
 
 
-@app.route('/api/analytics/event', methods=['POST'])
+@app.route('/api/site-activity/event', methods=['POST'])
 def analytics_event():
     """Public and anonymous: count one visit or click. Stores no IP address, no browser details, no cookie.
     Your own clicks (while logged in to the admin) and bots are ignored."""
@@ -1229,7 +1229,7 @@ def analytics_event():
     return '', 204
 
 
-@app.route('/api/analytics/summary')
+@app.route('/api/site-activity/summary')
 def analytics_summary():
     """Admin only: the numbers for the Site Activity page."""
     if not session.get('admin_logged_in'):

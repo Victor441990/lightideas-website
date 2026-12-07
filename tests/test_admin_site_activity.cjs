@@ -72,7 +72,7 @@ test('opening the page loads the numbers at once and then every 4 seconds, with 
   t.api.startSiteActivity();
   await flush();
   assert.equal(t.requests.length, 1);
-  assert.equal(t.requests[0], '/api/analytics/summary?range=today');
+  assert.equal(t.requests[0], '/api/site-activity/summary?range=today');
   assert.deepEqual([...t.timers.values()].map(x => x.ms), [4000]);
   t.api.startSiteActivity();                                                    // clicking the sidebar again
   assert.equal(t.timers.size, 1);
@@ -117,7 +117,7 @@ test('switching the range asks for that range and highlights its button', async 
   await flush();
   t.api.setSiteRange('7d');
   await flush();
-  assert.equal(t.requests.pop(), '/api/analytics/summary?range=7d');
+  assert.equal(t.requests.pop(), '/api/site-activity/summary?range=7d');
   assert.equal(t.nodes['saRange-7d'].style.opacity, '1');
   assert.equal(t.nodes['saRange-today'].style.opacity, '0.45');
   assert.match(text(t), /Last 7 days/);

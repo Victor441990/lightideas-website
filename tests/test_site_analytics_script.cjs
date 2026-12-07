@@ -1,11 +1,11 @@
-// static/js/site-analytics.js in a fake browser: what it sends, when, and that it never breaks a page.
+// static/js/site-activity.js in a fake browser: what it sends, when, and that it never breaks a page.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, '..', 'static', 'js', 'site-analytics.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '..', 'static', 'js', 'site-activity.js'), 'utf8');
 
 class FakeBlob { constructor(parts, options) { this.text = parts.join(''); this.type = options && options.type; } }
 
@@ -59,7 +59,7 @@ test('the first page of a session records one visit; moving to a second page rec
   assert.equal(first.events()[0].page, '/');
   const second = page({ url: 'https://lightideastechnology.com.ng/laptopseal', session: first.sessionStore });
   assert.deepEqual(second.events(), []);
-  assert.equal(first.sent.beacons[0].target, '/api/analytics/event');
+  assert.equal(first.sent.beacons[0].target, '/api/site-activity/event');
   assert.equal(first.sent.beacons[0].blob.type, 'application/json');
 });
 
@@ -205,6 +205,6 @@ test('a failure while sending never reaches the visitor', () => {
 test('it is plain old-browser JavaScript and only ever talks to this website', () => {
   const code = source.replace(/\/\*[\s\S]*?\*\//g, '');                                       // look at the code, not the comments
   assert.doesNotMatch(code, /=>|\blet\b|\bconst\b|\?\.|\?\?|async |await |class /);              // no modern syntax
-  assert.deepEqual([...source.matchAll(/ENDPOINT = '([^']+)'/g)].map(m => m[1]), ['/api/analytics/event']);
+  assert.deepEqual([...source.matchAll(/ENDPOINT = '([^']+)'/g)].map(m => m[1]), ['/api/site-activity/event']);
   assert.doesNotMatch(source, /https?:\/\/|XMLHttpRequest|document\.cookie|localStorage\.setItem\([^)]*(email|name)/);
 });

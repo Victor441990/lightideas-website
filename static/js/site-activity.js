@@ -7,7 +7,7 @@
    JavaScript on purpose. Add ?notrack=1 to any page address to stop counting THIS browser (?notrack=0 undoes it). */
 (function () {
   'use strict';
-  var ENDPOINT = '/api/analytics/event';
+  var ENDPOINT = '/api/site-activity/event';
   var PLANS = ['single', 'basic', 'business', 'unlimited'];
 
   function session() { try { var s = window.sessionStorage; s.setItem('__ls', '1'); s.removeItem('__ls'); return s; } catch (e) { return null; } }

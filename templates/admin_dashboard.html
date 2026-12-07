@@ -1124,7 +1124,7 @@ async function loadSiteActivity() {
   if (!page.classList.contains('active')) { clearInterval(siteTimer); siteTimer = null; return; }   // stop when you leave the page
   const error = document.getElementById('saError');
   try {
-    const res = await fetch('/api/analytics/summary?range=' + encodeURIComponent(siteRange), {cache: 'no-store'});
+    const res = await fetch('/api/site-activity/summary?range=' + encodeURIComponent(siteRange), {cache: 'no-store'});
     if (!res.ok) throw new Error('HTTP ' + res.status);
     renderSiteActivity(await res.json());
     error.style.display = 'none';

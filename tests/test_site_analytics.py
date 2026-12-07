@@ -223,7 +223,7 @@ class RouteTests(unittest.TestCase):
 
     def post(self, payload, client=None, **kwargs):
         kwargs.setdefault('headers', {'User-Agent': UA})
-        return (client or self.client).post('/api/analytics/event', json=payload, **kwargs)
+        return (client or self.client).post('/api/site-activity/event', json=payload, **kwargs)
 
     def admin(self):
         with self.client.session_transaction() as session:
@@ -245,7 +245,7 @@ class RouteTests(unittest.TestCase):
 
     def test_sendbeacon_style_requests_work(self):
         # navigator.sendBeacon posts the JSON with whatever content type the page gave it
-        reply = self.client.post('/api/analytics/event', data='{"event":"download_click","key":"laptopseal","page":"/laptopseal"}',
+        reply = self.client.post('/api/site-activity/event', data='{"event":"download_click","key":"laptopseal","page":"/laptopseal"}',
                                  content_type='text/plain;charset=UTF-8', headers={'User-Agent': UA})
         self.assertEqual(reply.status_code, 204)
         self.assertEqual(self.db.site_events.count_documents({'event': 'download_click'}), 1)
@@ -253,7 +253,7 @@ class RouteTests(unittest.TestCase):
     def test_bad_requests_are_refused_and_store_nothing(self):
         self.assertEqual(self.post({'event': 'plan_click', 'key': 'gold'}).status_code, 400)
         self.assertEqual(self.post({'event': 'nonsense'}).status_code, 400)
-        self.assertEqual(self.client.post('/api/analytics/event', data='not json', content_type='text/plain', headers={'User-Agent': UA}).status_code, 400)
+        self.assertEqual(self.client.post('/api/site-activity/event', data='not json', content_type='text/plain', headers={'User-Agent': UA}).status_code, 400)
         self.assertEqual(self.post({'event': 'visit', 'pad': 'x' * 3000}).status_code, 413)
         self.assertEqual(self.post({'event': 'visit'}, headers={'User-Agent': UA, 'Origin': 'https://evil.example'}).status_code, 403)
         self.assertEqual(self.db.site_events.count_documents({}), 0)
@@ -296,21 +296,21 @@ class RouteTests(unittest.TestCase):
         self.assertTrue(self.backend._ANALYTICS_STATE['indexed'])
 
     def test_the_summary_is_for_the_admin_only_and_is_never_cached(self):
-        self.assertEqual(self.client.get('/api/analytics/summary').status_code, 401)
+        self.assertEqual(self.client.get('/api/site-activity/summary').status_code, 401)
         self.post({'event': 'plan_click', 'key': 'unlimited'})
         self.admin()
-        reply = self.client.get('/api/analytics/summary?range=today')
+        reply = self.client.get('/api/site-activity/summary?range=today')
         self.assertEqual(reply.status_code, 200)
         self.assertEqual(reply.headers['Cache-Control'], 'no-store')
         self.assertEqual({p['id']: p['clicks'] for p in reply.json['plans']}, {'single': 0, 'basic': 0, 'business': 0, 'unlimited': 1})
-        self.assertEqual(self.client.get('/api/analytics/summary?range=bogus').json['range'], 'today')
+        self.assertEqual(self.client.get('/api/site-activity/summary?range=bogus').json['range'], 'today')
 
     def test_a_new_click_shows_up_in_the_very_next_summary(self):
         self.admin()
-        first = self.client.get('/api/analytics/summary').json
+        first = self.client.get('/api/site-activity/summary').json
         stranger = self.backend.app.test_client()
         self.post({'event': 'download_click', 'key': 'laptopseal'}, client=stranger)
-        second = self.client.get('/api/analytics/summary').json
+        second = self.client.get('/api/site-activity/summary').json
         self.assertEqual((first['download']['clicks'], second['download']['clicks']), (0, 1))
         self.assertEqual(second['recent'][0]['event'], 'download_click')
 
@@ -337,7 +337,7 @@ class WhereItIsInstalledTests(unittest.TestCase):
         for path in ('/', '/catalog', '/laptopseal', '/guide', '/terms', '/join', '/links', '/save'):
             status, html = self.page(path)
             if status == 200:
-                self.assertIn('/static/js/site-analytics.js', html, path)
+                self.assertIn('/static/js/site-activity.js', html, path)
         self.assertEqual(sum(1 for p in ('/', '/laptopseal', '/guide', '/terms', '/join', '/links')
                              if self.page(p)[0] == 200), 6)
 
@@ -345,10 +345,10 @@ class WhereItIsInstalledTests(unittest.TestCase):
         for path in ('/laptopseal/vendor', '/laptopseal/vendor/link', '/laptopseal/vendor/purchase', '/laptopseal/vendor/confirmation',
                      '/laptopseal/activate', '/victor-admin', '/victor-admin/laptopseal'):
             status, html = self.page(path)
-            self.assertNotIn('site-analytics', html, path)
+            self.assertNotIn('/static/js/site-activity.js', html, path)
         import pathlib
         carriers = {p.name for p in (pathlib.Path(__file__).resolve().parents[1] / 'templates').glob('*.html')
-                    if 'site-analytics' in p.read_text(encoding='utf-8-sig')}
+                    if '/static/js/site-activity.js' in p.read_text(encoding='utf-8-sig')}
         self.assertEqual(carriers, {'index.html', 'catalog.html', 'laptopseal.html', 'guide.html', 'terms.html',
                                     'save.html', 'join.html', 'links.html'})
 
@@ -366,7 +366,7 @@ class WhereItIsInstalledTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             session['admin_logged_in'] = True
         html = self.client.get('/victor-admin/dashboard').get_data(as_text=True)
-        for text in ('Site Activity (live)', "showPage('siteactivity');startSiteActivity()", '/api/analytics/summary',
+        for text in ('Site Activity (live)', "showPage('siteactivity');startSiteActivity()", '/api/site-activity/summary',
                      'id="page-siteactivity"', 'utm_source=broadcast'):
             self.assertIn(text, html)
         self.assertNotIn("showPage('linkstats');loadLinkStats()", html)
