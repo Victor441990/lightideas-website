@@ -393,7 +393,7 @@
     <span id="pricing"></span>
 
     <div class="dl-wrap">
-        <a class="dl-btn" href="/laptopseal/download">&#11015; Download Free &mdash; Battery Check Included</a>
+        <a class="dl-btn" href="/laptopseal/download" data-track-event="download_click" data-track-key="laptopseal">&#11015; Download Free &mdash; Battery Check Included</a>
         <div class="dl-note">Windows may show &ldquo;Unknown Publisher&rdquo; &mdash; that's normal, click <strong>More info &rarr; Run anyway</strong></div>
     </div>
 
@@ -413,7 +413,7 @@
                 {% endfor %}
             </ul>
             {% if checkout_enabled %}
-            <a class="buy-btn" href="/laptopseal/vendor/purchase?plan={{ card.id }}">Buy &mdash; {{ card.price_text }}</a>
+            <a class="buy-btn" href="/laptopseal/vendor/purchase?plan={{ card.id }}" data-track-event="plan_click" data-track-key="{{ card.id }}">Buy &mdash; {{ card.price_text }}</a>
             {% else %}
             <span class="buy-btn buy-btn-off" aria-disabled="true">Checkout coming soon</span>
             {% endif %}
@@ -484,5 +484,6 @@
     })();
 </script>
 
+<script src="/static/js/site-analytics.js" defer></script>
 </body>
 </html>

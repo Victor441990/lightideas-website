@@ -468,7 +468,7 @@
       <div class="price">₦2,000</div>
       <div class="price-note">Battery free · Full access 30 days · One laptop</div>
     </div>
-    <a href="/laptopseal/download" class="btn-pay" style="display:block;text-decoration:none;text-align:center;margin-bottom:10px;">⬇ Download Free (Battery)</a>
+    <a href="/laptopseal/download" data-track-event="download_click" data-track-key="laptopseal" class="btn-pay" style="display:block;text-decoration:none;text-align:center;margin-bottom:10px;">⬇ Download Free (Battery)</a>
     <a href="/laptopseal" class="btn-pay" style="display:block;text-decoration:none;text-align:center;background:transparent;color:var(--gold);border:1.5px solid var(--gold);">See Pricing & Full Details</a>
     <span class="modal-close" onclick="closeDiagModal()">✕ Close</span>
   </div>
@@ -536,5 +536,6 @@
 
 <script src="https://js.paystack.co/v1/inline.js"></script>
 <script src="/static/js/main.js"></script>
+<script src="/static/js/site-analytics.js" defer></script>
 </body>
 </html>

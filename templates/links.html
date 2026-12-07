@@ -394,7 +394,7 @@ body{
       </div>
     </div>
 
-    <a href="/laptopseal/download" onclick="trackClick('diagnostic')" style="display:block;background:#C5A314;color:#000;border:none;border-radius:50px;padding:13px 32px;font-family:'Outfit',sans-serif;font-weight:700;font-size:0.88em;cursor:pointer;width:100%;text-decoration:none;margin-bottom:10px;">⬇ Download Free (Battery)</a>
+    <a href="/laptopseal/download" data-track-event="download_click" data-track-key="laptopseal" onclick="trackClick('diagnostic')" style="display:block;background:#C5A314;color:#000;border:none;border-radius:50px;padding:13px 32px;font-family:'Outfit',sans-serif;font-weight:700;font-size:0.88em;cursor:pointer;width:100%;text-decoration:none;margin-bottom:10px;">⬇ Download Free (Battery)</a>
     <a href="/laptopseal" style="display:block;background:transparent;color:#C5A314;border:1.5px solid rgba(197,163,20,0.4);border-radius:50px;padding:12px 32px;font-family:'Outfit',sans-serif;font-weight:700;font-size:0.84em;cursor:pointer;width:100%;text-decoration:none;margin-bottom:14px;">See Pricing & Full Details</a>
     <button onclick="closeToolModal()" style="background:none;color:#555;border:none;font-family:'Outfit',sans-serif;font-size:0.8em;cursor:pointer;">✕ Close</button>
   </div>
@@ -475,5 +475,6 @@ document.getElementById('emailInput').addEventListener('keydown', function(e) {
   if (e.key === 'Enter') submitEmail();
 });
 </script>
+<script src="/static/js/site-analytics.js" defer></script>
 </body>
 </html>

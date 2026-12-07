@@ -149,7 +149,7 @@ body{background:var(--black2);color:#e8e8e8;font-family:var(--font-body);min-hei
     <div class="sidebar-item" onclick="showPage('emails')"><span class="icon">📧</span> Subscribers</div>
     <div class="sidebar-item" onclick="showPage('emailsender')"><span class="icon">📨</span> Send Email</div>
     <div class="sidebar-divider"></div>
-    <div class="sidebar-item" onclick="showPage('linkstats');loadLinkStats()"><span class="icon">🔗</span> Link Clicks</div>
+    <div class="sidebar-item" onclick="showPage('siteactivity');startSiteActivity()"><span class="icon">📈</span> Site Activity (live)</div>
     <div class="sidebar-item" onclick="showPage('laptopseal');loadLaptopSeal()"><span class="icon">🔬</span> LaptopSeal</div>
     <div class="sidebar-item" onclick="window.location.href='/victor-admin/laptopseal'"><span class="icon">🔑</span> LaptopSeal Licenses</div>
     <div class="sidebar-item" onclick="window.location.href='/victor-admin/laptopseal#vendor-packages'"><span class="icon">📦</span> Vendor Packages</div>
@@ -487,6 +487,28 @@ body{background:var(--black2);color:#e8e8e8;font-family:var(--font-body);min-hei
       {% else %}
       <div style="text-align:center;padding:60px;color:var(--muted);">No subscribers yet.</div>
       {% endif %}
+    </div>
+
+    <!-- SITE ACTIVITY (our own live analytics) -->
+    <div class="page" id="page-siteactivity">
+      <div class="section-head">
+        <h2>SITE ACTIVITY</h2>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <span id="saLive" style="font-size:0.75em;color:#4ade80;">● LIVE</span>
+          <span id="saUpdated" style="font-size:0.72em;color:var(--muted);"></span>
+          <button class="btn-add" id="saRange-today" onclick="setSiteRange('today')">Today</button>
+          <button class="btn-add" id="saRange-7d" onclick="setSiteRange('7d')">7 days</button>
+          <button class="btn-add" id="saRange-30d" onclick="setSiteRange('30d')">30 days</button>
+          <button class="btn-add" id="saRange-all" onclick="setSiteRange('all')">All time</button>
+        </div>
+      </div>
+      <div style="background:#0a1a0a;border:1px solid #14532d;border-radius:10px;padding:12px 16px;margin-bottom:20px;font-size:0.78em;color:#4ade80;line-height:1.6;">
+        Our own counter: no Google, no cookies, no IP addresses saved. Numbers refresh every 4 seconds. Days are Lagos days.
+        Your own clicks while you are logged in here are not counted, and adding <strong>?notrack=1</strong> to any page address stops counting that browser.
+        Tag a link like <strong>?utm_source=broadcast&amp;utm_medium=whatsapp&amp;utm_campaign=vendor_demo</strong> to see how many came from it.
+      </div>
+      <div id="saError" style="display:none;color:#f87171;font-size:0.8em;margin-bottom:12px;"></div>
+      <div id="saContent"><div style="text-align:center;padding:60px;color:var(--muted);">Loading...</div></div>
     </div>
 
     <!-- LINK STATS -->
@@ -1016,6 +1038,103 @@ async function sendBulkEmail() {
   btn.disabled = false; btn.innerHTML = '📨 Send Email';
 }
 
+let siteRange = 'today';
+let siteTimer = null;
+function startSiteActivity() {
+  loadSiteActivity();
+  if (!siteTimer) siteTimer = setInterval(loadSiteActivity, 4000);
+}
+function setSiteRange(range) { siteRange = range; loadSiteActivity(); }
+function saText(parent, tag, text, style) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (style) node.style.cssText = style;
+  parent.appendChild(node);
+  return node;
+}
+function saNaira(n) { return '₦' + Number(n || 0).toLocaleString('en-NG'); }
+function saLagos(iso, withSeconds) {
+  return new Date(iso).toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit', second: withSeconds ? '2-digit' : undefined, timeZone: 'Africa/Lagos'});
+}
+function saEventName(row, plans) {
+  if (row.event === 'visit') return 'Visit';
+  if (row.event === 'plan_click') {
+    const plan = plans.find(p => p.id === row.key);
+    return 'Price button: ' + (plan ? plan.label + ' (' + saNaira(plan.price_naira) + ')' : row.key);
+  }
+  if (row.event === 'download_click') return 'LaptopSeal download click';
+  const names = {whatsapp: 'WhatsApp link', phone: 'Phone link', email: 'Email link'};
+  return names[row.key] || (row.key.indexOf('out:') === 0 ? 'Link to ' + row.key.slice(4) : 'Link: ' + row.key);
+}
+function saCard(parent, number, label, sub) {
+  const card = document.createElement('div');
+  card.style.cssText = 'background:var(--black);border:1px solid #1a1a1a;border-radius:14px;padding:18px;flex:1;min-width:150px;';
+  saText(card, 'div', number, 'font-size:1.9em;font-weight:800;color:var(--gold);');
+  saText(card, 'div', label, 'font-size:0.72em;color:var(--muted);text-transform:uppercase;letter-spacing:1px;');
+  if (sub) saText(card, 'div', sub, 'font-size:0.72em;color:#777;margin-top:4px;');
+  parent.appendChild(card);
+}
+function saTable(parent, title, headers, rows, emptyText) {
+  const box = document.createElement('div');
+  box.style.cssText = 'background:var(--black);border:1px solid #1a1a1a;border-radius:14px;padding:16px 18px;margin-bottom:18px;overflow-x:auto;';
+  saText(box, 'div', title, 'font-size:0.8em;font-weight:700;color:var(--gold);letter-spacing:1px;text-transform:uppercase;margin-bottom:10px;');
+  if (!rows.length) { saText(box, 'div', emptyText, 'color:var(--muted);font-size:0.85em;padding:8px 0;'); parent.appendChild(box); return; }
+  const table = document.createElement('table');
+  table.style.cssText = 'width:100%;border-collapse:collapse;font-size:0.85em;';
+  const head = document.createElement('tr');
+  headers.forEach((h, i) => saText(head, 'th', h, 'text-align:' + (i ? 'right' : 'left') + ';color:var(--muted);font-weight:500;padding:6px 8px;border-bottom:1px solid #222;'));
+  table.appendChild(head);
+  rows.forEach(cells => {
+    const tr = document.createElement('tr');
+    cells.forEach((c, i) => saText(tr, 'td', String(c), 'text-align:' + (i ? 'right' : 'left') + ';padding:7px 8px;border-bottom:1px solid #151515;color:#ddd;'));
+    table.appendChild(tr);
+  });
+  box.appendChild(table);
+  parent.appendChild(box);
+}
+function renderSiteActivity(d) {
+  const root = document.getElementById('saContent');
+  root.replaceChildren();
+  const cards = document.createElement('div');
+  cards.style.cssText = 'display:flex;gap:14px;flex-wrap:wrap;margin-bottom:18px;';
+  saCard(cards, d.visits.count, 'Visits', d.range === 'today' ? '' : d.visits.today + ' today');
+  saCard(cards, d.download.clicks, 'LaptopSeal download clicks', d.range === 'today' ? '' : d.download.today + ' today');
+  saCard(cards, d.plan_clicks_total, 'Price button clicks', 'all four plans');
+  root.appendChild(cards);
+  saTable(root, 'Price buttons (' + d.range_label + ')', ['Plan', 'Clicks', 'Today'],
+    d.plans.map(p => [p.label + ' ' + saNaira(p.price_naira), p.clicks, p.today]), '');
+  saTable(root, 'Where visitors came from (' + d.range_label + ')', ['Source', 'Visits', 'Price clicks', 'Downloads', 'Other links'],
+    d.sources.map(r => [r.source, r.visits, r.plan_clicks, r.download_clicks, r.link_clicks]),
+    'Nothing yet. Tag a link with ?utm_source=... and share it.');
+  saTable(root, 'Other links (' + d.range_label + ')', ['Link', 'Where', 'Clicks'],
+    d.links.map(r => [r.label, r.where, r.clicks]), 'No link clicks yet.');
+  saTable(root, 'Last 7 days', ['Day', 'Visits', 'Price clicks', 'Downloads'],
+    d.daily.slice().reverse().map(r => [r.day, r.visits, r.plan_clicks, r.download_clicks]), '');
+  saTable(root, 'Live feed (newest first)', ['What happened', 'Source', 'Time (Lagos)'],
+    d.recent.map(r => [saEventName(r, d.plans) + (r.page ? ' on ' + r.page : ''), r.source, saLagos(r.at, true)]),
+    'Waiting for the first visit...');
+  ['today', '7d', '30d', 'all'].forEach(key => {
+    const button = document.getElementById('saRange-' + key);
+    if (button) button.style.opacity = key === d.range ? '1' : '0.45';
+  });
+  document.getElementById('saUpdated').textContent = 'updated ' + saLagos(d.generated_at, true);
+}
+async function loadSiteActivity() {
+  const page = document.getElementById('page-siteactivity');
+  if (!page.classList.contains('active')) { clearInterval(siteTimer); siteTimer = null; return; }   // stop when you leave the page
+  const error = document.getElementById('saError');
+  try {
+    const res = await fetch('/api/analytics/summary?range=' + encodeURIComponent(siteRange), {cache: 'no-store'});
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    renderSiteActivity(await res.json());
+    error.style.display = 'none';
+    document.getElementById('saLive').textContent = '● LIVE';
+  } catch (e) {
+    error.textContent = 'Could not refresh just now (' + e.message + '). Trying again in a few seconds.';
+    error.style.display = 'block';
+    document.getElementById('saLive').textContent = '○ reconnecting';
+  }
+}
 async function loadLinkStats() {
   const container = document.getElementById('linkStatsContent');
   container.innerHTML = '<div style="text-align:center;padding:40px;color:var(--muted);">Loading...</div>';

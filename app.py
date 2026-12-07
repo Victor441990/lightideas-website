@@ -21,6 +21,7 @@ from owner_master_security import (
 )
 from laptopseal_vendor import VENDOR_PLANS, VendorLicenseError
 import laptopseal_vendor_access as vendor_access
+import site_analytics
 from laptopseal_vendor_auth import normalize_email as normalize_vendor_email, _take_request_slot
 from laptopseal_vendor_payments import (
     PRODUCT_ID as VENDOR_PRODUCT_ID, issue_paid_vendor_package,
@@ -1196,6 +1197,47 @@ def click_analytics():
         'by_link_source': by_link_source,
         'by_day': by_day
     })
+
+# ── Site activity counter (our own analytics: pricing clicks, downloads, visits, links) ─────────
+_ANALYTICS_STATE = {'indexed': False}
+
+
+@app.route('/api/analytics/event', methods=['POST'])
+def analytics_event():
+    """Public and anonymous: count one visit or click. Stores no IP address, no browser details, no cookie.
+    Your own clicks (while logged in to the admin) and bots are ignored."""
+    if (request.content_length or 0) > 2048:
+        return '', 413
+    origin = request.headers.get('Origin')
+    if origin and urlsplit(origin).netloc != request.host:
+        return '', 403
+    event = site_analytics.clean_event(request.get_json(force=True, silent=True), request.host)
+    if event is None:
+        return '', 400
+    if session.get('admin_logged_in') or site_analytics.BOT.search(request.headers.get('User-Agent') or ''):
+        return '', 204
+    try:
+        db = get_db()
+        now = datetime.datetime.utcnow()
+        if not _ANALYTICS_STATE['indexed']:
+            site_analytics.ensure_indexes(db)
+            _ANALYTICS_STATE['indexed'] = True
+        if site_analytics.allow(db, request.remote_addr or 'unknown', app.secret_key, now):
+            site_analytics.record_event(db, event, now)
+    except Exception:
+        app.logger.warning('site analytics event not recorded', exc_info=True)
+    return '', 204
+
+
+@app.route('/api/analytics/summary')
+def analytics_summary():
+    """Admin only: the numbers for the Site Activity page."""
+    if not session.get('admin_logged_in'):
+        return jsonify({'success': False}), 401
+    response = jsonify(site_analytics.summarize(get_db(), range_key=request.args.get('range', 'today')))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
 
 # ─── LAPTOPSEAL ROUTES ─────────────────────────────────────────────────────
 
