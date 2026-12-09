@@ -141,6 +141,82 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(client.post('/practice/pay/%s/pay' % started['reference']).status_code, 400)      # only once
         self.assertEqual(client.get('/practice/pay/nope').status_code, 404)
 
+    def renewal_harness(self):
+        practice = harness.PracticePaystack(5050)
+        app = harness.build_app(practice, {'days': 0.0})
+        client = app.test_client()
+        laptop = client.get('/harness/laptop/A').get_json()
+        started = client.post('/api/v2/signup/start', json={'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
+                                                           'pin': '48213', 'channel': 'card'}).get_json()
+        client.post('/practice/pay/%s/pay' % started['reference'])
+        client.post('/api/v2/payment/status', json={'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': laptop})
+        return client
+
+    def jump(self, client, hours):
+        state = client.get('/harness/state').get_json()
+        ends = dt.datetime.strptime(state['plan_ends'], '%Y-%m-%dT%H:%M:%SZ')
+        days = (ends - dt.datetime.utcnow()).total_seconds() / 86400 + hours / 24 + 0.0007
+        client.post('/harness/time', json={'days': days})
+
+    def test_the_renewal_timer_button_charges_the_card_when_the_plan_ends_and_starts_a_fresh_30_days(self):
+        client = self.renewal_harness()
+        before = client.get('/harness/state').get_json()['plan_ends']
+        self.jump(client, -72)
+        self.assertEqual(client.post('/harness/run-renewals', json={}).get_json()['charged'], 0)             # 3 days early: nothing
+        self.jump(client, 0)
+        result = client.post('/harness/run-renewals', json={}).get_json()
+        self.assertEqual((result['charged'], result['charging_enabled']), (1, True))
+        state = client.get('/harness/state').get_json()
+        self.assertEqual(len(state['payments']), 2)
+        self.assertEqual(state['payments'][1]['source'], 'renewal')
+        self.assertGreater(state['plan_ends'], before)
+        self.assertEqual(state['renewals'][0]['state'], 'done')
+        self.assertTrue(any('renewed' in m['subject'] for m in state['mail']))
+        self.assertEqual(client.post('/harness/run-renewals', json={}).get_json()['charged'], 0)             # pressing again: nothing
+
+    def test_a_declined_charge_is_emailed_and_retried_two_hours_later_and_then_succeeds(self):
+        client = self.renewal_harness()
+        self.jump(client, 0)
+        result = client.post('/harness/run-renewals', json={'next': 'decline'}).get_json()
+        self.assertEqual((result['failed'], result['charged']), (1, 0))
+        state = client.get('/harness/state').get_json()
+        self.assertEqual(state['renewals'][0]['state'], 'retrying')
+        self.assertTrue(any('could not renew' in m['subject'].lower() for m in state['mail']))
+        self.jump(client, 1)
+        self.assertEqual(client.post('/harness/run-renewals', json={}).get_json()['charged'], 0)             # too early for the retry
+        self.jump(client, 2.01)
+        self.assertEqual(client.post('/harness/run-renewals', json={}).get_json()['charged'], 1)
+        self.assertEqual(client.get('/harness/state').get_json()['renewals'][0]['state'], 'done')
+
+    def test_a_lost_reply_and_a_bank_approval_request_are_handled_without_charging_twice(self):
+        client = self.renewal_harness()
+        self.jump(client, 0)
+        self.assertEqual(client.post('/harness/run-renewals', json={'next': 'lost'}).get_json()['unclear'], 1)
+        self.jump(client, 1)
+        client.post('/harness/run-renewals', json={})
+        state = client.get('/harness/state').get_json()
+        self.assertEqual(len(state['payments']), 1)                                                          # never charged blindly
+        self.assertEqual(state['renewals'][0]['attempts'][0].split(':')[1].strip().split(' ')[0], 'failed')
+        client2 = self.renewal_harness()
+        self.jump(client2, 0)
+        client2.post('/harness/run-renewals', json={'next': 'otp'})
+        mail = client2.get('/harness/state').get_json()['mail']
+        self.assertTrue(any('approve the payment yourself' in m['text'] for m in mail))
+
+    def test_a_bank_transfer_customer_gets_a_reminder_with_a_payment_link(self):
+        practice = harness.PracticePaystack(5050)
+        client = harness.build_app(practice, {'days': 0.0}).test_client()
+        laptop = client.get('/harness/laptop/A').get_json()
+        started = client.post('/api/v2/signup/start', json={'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
+                                                           'pin': '48213', 'channel': 'transfer'}).get_json()
+        client.post('/practice/pay/%s/pay' % started['reference'])
+        client.post('/api/v2/payment/status', json={'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': laptop})
+        self.jump(client, -72)
+        self.assertEqual(client.post('/harness/run-renewals', json={}).get_json()['reminders'], 1)
+        mail = client.get('/harness/state').get_json()['mail']
+        reminder = [m for m in mail if 'ends' in m['subject']][0]
+        self.assertIn('http://127.0.0.1:5050/practice/pay/', reminder['text'])
+
     def test_a_declined_practice_card_changes_nothing(self):
         practice = harness.PracticePaystack(5050)
         client = harness.build_app(practice, {'days': 0.0}).test_client()

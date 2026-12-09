@@ -46,6 +46,14 @@ class PracticePaystack:
     def verify(self, reference):
         return self.results.get(reference, {'status': 'abandoned', 'reference': reference})
 
+    def charge_authorization(self, email, amount, code, reference, metadata):
+        """A saved-card charge in practice mode: always approved (the test page can make it fail instead)."""
+        self.results[reference] = {
+            'status': 'success', 'reference': reference, 'amount': amount, 'currency': 'NGN', 'channel': 'card',
+            'paid_at': dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%S.000Z'), 'metadata': metadata, 'customer': {'email': email},
+            'authorization': {'authorization_code': code, 'reusable': True, 'last4': '4081', 'brand': 'visa'}}
+        return {'status': 'success', 'reference': reference}
+
     def settle(self, reference, action):
         made = self.created.get(reference)
         if not made or reference in self.results:
@@ -148,7 +156,58 @@ def build_app(paystack, now_offset=None, public_key_file=None):
         payments = [{'reference': p['reference'], 'channel': p.get('channel'), 'paid_at': v2.iso(p['paid_at']), 'period_end': v2.iso(p['period_end']), 'source': p['source']}
                     for p in db.lv2_payments.find({}).sort('paid_at', 1)]
         usage = db.lv2_usage.count_documents({})
-        return jsonify({'now': v2.iso(clock), 'days_ahead': offset['days'], 'accounts': accounts, 'payments': payments, 'mail': mail[-12:], 'usage_events': usage, 'paystack_trace': trace[-14:]})
+        renewals = [{'cycle_end': v2.iso(r['cycle_end']), 'state': r['state'], 'next_at': v2.iso(r.get('next_at')),
+                     'attempts': ['%s: %s' % (a['n'], a['status'] + (' (' + a['reason'] + ')' if a.get('reason') else '')) for a in r.get('attempts', [])]}
+                    for r in db.lv2_renewals.find({}).sort('cycle_end', 1)]
+        return jsonify({'now': v2.iso(clock), 'days_ahead': offset['days'], 'accounts': accounts, 'payments': payments, 'mail': mail[-12:],
+                        'usage_events': usage, 'paystack_trace': trace[-14:], 'renewals': renewals,
+                        'plan_ends': (v2.iso(db.lv2_accounts.find_one({}).get('access_until')) if db.lv2_accounts.find_one({}) else None)})
+
+    import laptopseal_v2_scheduler as sched
+    charge_plan = {'next': 'normal'}
+
+    class ChargeControl:
+        """Lets the test page decide what the NEXT saved-card charge does, so declines and retries can be seen."""
+        def initialize(self, *args):
+            return TimeAwarePaystack().initialize(*args)
+
+        def verify(self, reference):
+            return TimeAwarePaystack().verify(reference)
+
+        def charge_authorization(self, email, amount, code, reference, metadata):
+            mode, charge_plan['next'] = charge_plan['next'], 'normal'
+            trace.append({'at': v2.iso(v2.utcnow()), 'reference': reference, 'what': 'Saved card charged by the renewal timer (test page chose: %s)' % mode})
+            if mode == 'decline':
+                return {'status': 'failed', 'gateway_response': 'Insufficient Funds'}
+            if mode == 'otp':
+                return {'status': 'send_otp'}
+            if mode == 'lost':
+                raise OSError('pretend the connection dropped before we heard back')
+            return paystack.charge_authorization(email, amount, code, reference, metadata)
+
+    def renewal_link(account, when):
+        reference, _secret = v2.new_intent(db, account, 'transfer', when)
+        return paystack.initialize(account['email'], v2.PRICE_KOBO, reference, ['bank_transfer', 'bank', 'ussd'],
+                                   {'product': 'laptopseal_v2', 'account_id': account['_id']})['authorization_url']
+
+    @app.route('/harness/run-renewals', methods=['POST'])
+    def run_renewals_now():
+        """What the outside timer does every few minutes in real life: charge cards that are due, send reminders."""
+        charge_plan['next'] = (request.get_json(silent=True) or {}).get('next', 'normal')
+        summary = sched.run_renewals(db, ChargeControl(), send, now(), charging_enabled=True, make_link=renewal_link)
+        return jsonify(summary)
+
+    @app.route('/harness/set-plan-end', methods=['POST'])
+    def set_plan_end():
+        """Test only: make the (only) account's plan end N seconds from now on the REAL clock, with no time travel. Lets a real
+        laptop watch a renewal happen live."""
+        seconds = float((request.get_json(silent=True) or {}).get('seconds') or 0)
+        end = now() + dt.timedelta(seconds=seconds)
+        for payment in db.lv2_payments.find({'status': 'paid'}):
+            db.lv2_payments.update_one({'_id': payment['_id']}, {'$set': {'period_end': end}})
+        for account in db.lv2_accounts.find({}):
+            db.lv2_accounts.update_one({'_id': account['_id']}, {'$set': {'access_until': v2.access_until(db, account['_id'])}})
+        return jsonify({'success': True, 'plan_ends': v2.iso(end)})
 
     @app.route('/harness/time', methods=['POST'])
     def set_time():
@@ -239,6 +298,13 @@ PAGE = r"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="w
  <button onclick="renew()">Pay for another 30 days</button>
  <div id="rn_out" class="note"></div></section>
 
+<section><h2>Step 5 — Automatic renewal (the renewal timer)</h2>
+ <div class="note">In real life an outside timer wakes the website every few minutes. Here you press the button yourself. Card customers are charged when their 30 days end, and retried at +2, +6, +12 and +24 hours if it fails. Bank-transfer customers get reminders at 5, 3 and 1 days and on the day, each with a payment link. Reminders and receipts appear in the emails box below.</div>
+ <div class="row"><div><label>What should the NEXT saved-card charge do?</label><select id="rt_next"><option value="normal">Succeed</option><option value="decline">Be declined (insufficient funds)</option><option value="otp">Need the bank to approve it</option><option value="lost">Lose the reply (connection drops)</option></select></div></div>
+ <button onclick="jumpToEnd(0)">Jump to the moment the plan ends</button><button class="alt" onclick="jumpToEnd(2)">+2 hours</button><button class="alt" onclick="jumpToEnd(6)">+6 hours</button><button class="alt" onclick="jumpToEnd(12)">+12 hours</button><button class="alt" onclick="jumpToEnd(24)">+24 hours</button><button class="alt" onclick="jumpToEnd(-72)">3 days before the end</button>
+ <br><button onclick="runTimer()">&#9654; Run the renewal timer now</button>
+ <div id="rt_out" class="note"></div><div id="renewals" class="note"></div></section>
+
 <section><h2>What the server holds (what you will see on the dashboard)</h2><div id="state"></div></section>
 <section><h2>What Paystack said (for troubleshooting)</h2><div id="trace" class="note"></div></section>
 <section><h2>Emails that would have been sent</h2><div id="mail" class="note"></div></section>
@@ -270,12 +336,17 @@ async function refresh(){const components=await fetch('/harness/laptop/'+lastLap
 async function checkLicence(){const r=await fetch('/harness/check-licence',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({licence,laptop_id:laptopId})}).then(r=>r.json()); say('ac_msg',r.works?'YES — the laptop would run, offline, until '+r.valid_until:'NO — the laptop would be locked right now.',r.works?'ok':'bad');}
 async function forgot(){await api('pin/reset/start',{identifier:$('si_id').value}); say('ac_msg','Asked. Look at the emails section below for the reset code.','ok'); refreshState();}
 async function confirmReset(){const [s,j]=await api('pin/reset/confirm',{identifier:$('si_id').value,code:$('fg_code').value,new_pin:$('ac_new').value}); say('ac_msg',j.success?'Code reset. Sign in with the new code.':j.error,j.success?'ok':'bad');}
+async function jumpToEnd(hours){const s=await fetch('/harness/state').then(r=>r.json()); if(!s.plan_ends){$('rt_out').textContent='Create an account and pay first.';return;}
+ const days=(Date.parse(s.plan_ends)-Date.now())/86400000+hours/24+0.0007; $('tt_days').value=days.toFixed(5); await setTime(); $('rt_out').textContent='Pretend time moved to '+hours+' hour(s) after the plan end. Now press "Run the renewal timer".';}
+async function runTimer(){const r=await fetch('/harness/run-renewals',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({next:$('rt_next').value})}).then(r=>r.json());
+ $('rt_out').textContent='Timer ran: charged '+r.charged+', failed '+r.failed+', gave up '+r.gave_up+', unclear '+r.unclear+', reminders sent '+r.reminders+'.'; refreshState();}
 async function setTime(d){if(d!==undefined)$('tt_days').value=d; await fetch('/harness/time',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({days:$('tt_days').value})}); refreshState();}
 async function renew(){const [s,j]=await api('pay/renew',{identifier:$('si_id').value,pin:$('si_pin').value,channel:$('rn_channel').value}); if(!j.success){say('rn_out',j.error,'bad');return;}
  window.open(j.authorization_url,'_blank'); say('rn_out','Paystack opened. Pay with a test card; this page will pick it up…'); const components=await fetch('/harness/laptop/'+lastLaptop).then(r=>r.json()); clearInterval(poll); let tries=0;
  poll=setInterval(async()=>{ if(++tries>300){clearInterval(poll);return;} const [st,r]=await api('payment/status',{reference:j.reference,poll_secret:j.poll_secret,components,label:'Laptop '+lastLaptop});
   if(r.state==='paid'){clearInterval(poll);licence=r.licence;laptopId=r.laptop_id;say('rn_out','PAID. Plan now runs to '+r.account.access_until,'ok');refreshState();} else if(r.state==='failed'){clearInterval(poll);say('rn_out','Payment failed.','bad');}},3000);}
-async function refreshState(){const s=await fetch('/harness/state').then(r=>r.json()); $('clock').textContent='Pretend time: '+s.now+(s.days_ahead?'  (+'+s.days_ahead+' days)':'');
+async function refreshState(){const s=await fetch('/harness/state').then(r=>r.json());
+ $('renewals').innerHTML=s.renewals.length?'<table><tr><th>Period that ended</th><th>State</th><th>Next try</th><th>Tries</th></tr>'+s.renewals.map(r=>'<tr><td>'+r.cycle_end+'</td><td>'+r.state+'</td><td>'+(r.next_at||'')+'</td><td>'+r.attempts.join('<br>')+'</td></tr>').join('')+'</table>':''; $('clock').textContent='Pretend time: '+s.now+(s.days_ahead?'  (+'+s.days_ahead+' days)':'');
  let h='<table><tr><th>Account</th><th>Status</th><th>Plan ends</th><th>Laptop licences end</th><th>Auto-renew</th><th>Laptops</th><th>Flags</th></tr>';
  s.accounts.forEach(a=>h+='<tr><td>'+a.name+'<br>'+a.email+'</td><td>'+a.status+'</td><td>'+(a.access_until||'–')+'</td><td>'+(a.licence_valid_until||'–')+'</td><td>'+(a.auto_renew?'ON ('+a.card+')':'off')+'</td><td>'+a.laptops+'</td><td>'+(a.flags.join(', ')||'–')+'</td></tr>');
  h+='</table><br><table><tr><th>Payment</th><th>How</th><th>Paid</th><th>This payment\'s 30 days end</th><th>Type</th></tr>';

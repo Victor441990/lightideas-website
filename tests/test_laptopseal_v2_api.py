@@ -37,6 +37,14 @@ class FakePaystack:
             raise RuntimeError('down')
         return self.results.get(reference, {'status': 'abandoned', 'reference': reference})
 
+    def charge_authorization(self, email, amount, code, reference, metadata):
+        self.charges = getattr(self, 'charges', []) + [reference]
+        self.results[reference] = {
+            'status': 'success', 'reference': reference, 'amount': amount, 'currency': 'NGN', 'channel': 'card',
+            'paid_at': getattr(self, 'now', NOW).isoformat() + 'Z', 'metadata': metadata, 'customer': {'email': email},
+            'authorization': {'authorization_code': code, 'reusable': True, 'last4': '4081', 'brand': 'visa'}}
+        return {'status': 'success', 'reference': reference}
+
     def succeed(self, reference, channel='card', reusable=True, paid_at=NOW, amount=v2.PRICE_KOBO):
         init = self.initialized[reference]
         self.results[reference] = {
@@ -285,6 +293,118 @@ class SignInTests(ApiBase):
         self.assertEqual(self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2})[0], 200)
         self.assertEqual(self.post('account', {'licence': done['licence']})[1]['laptops_used'], 2)          # never changed
         self.assertEqual(self.post('account/laptops/restore', dict(base, pin='48213'))[0], 404)            # nothing to restore
+
+
+class RenewalTimerTests(ApiBase):
+    SECRET = 'timer-secret-for-tests'
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {'LAPTOPSEAL_V2_SCHEDULER_SECRET': self.SECRET})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tick(self, secret=SECRET, path='internal/run-renewals', method='post'):
+        headers = {'X-Scheduler-Secret': secret} if secret is not None else {}
+        response = getattr(self.client, method)('/api/v2/' + path, headers=headers)
+        return response.status_code, response.get_json()
+
+    def test_the_timer_needs_the_right_secret(self):
+        self.assertEqual(self.tick(None)[0], 403)
+        self.assertEqual(self.tick('wrong')[0], 403)
+        self.assertEqual(self.tick('')[0], 403)
+        self.assertEqual(self.tick()[0], 200)
+        with mock.patch.dict(os.environ, {'LAPTOPSEAL_V2_SCHEDULER_SECRET': ''}):
+            self.assertEqual(self.tick()[0], 503)                                     # not configured: refuses everyone
+
+    def test_while_the_licensing_mode_is_not_v2_the_timer_does_nothing(self):
+        with mock.patch.dict(os.environ, {'LAPTOPSEAL_LICENSING_MODE': 'legacy'}):
+            self.assertEqual(self.tick()[0], 404)
+
+    def test_cards_are_only_charged_when_charging_is_switched_on(self):
+        started, done = self.signup_and_pay()
+        end = self.db.lv2_accounts.find_one({})['access_until']
+        self.clock['now'] = end + dt.timedelta(minutes=2)
+        status, summary = self.tick()
+        self.assertEqual((status, summary['charging_enabled'], summary['would_charge'], summary['charged']), (200, False, 1, 0))
+        self.assertEqual(getattr(self.paystack, 'charges', []), [])
+        with mock.patch.dict(os.environ, {'LAPTOPSEAL_V2_CHARGING': '1'}):
+            self.clock['now'] = end + dt.timedelta(hours=1)
+            status, summary = self.tick()
+        self.assertEqual((summary['charging_enabled'], summary['charged']), (True, 1))
+        self.assertEqual(len(self.paystack.charges), 1)
+        self.assertEqual(self.db.lv2_payments.count_documents({}), 2)
+        self.assertTrue(any('renewed' in m[1] for m in self.mail))
+
+    def test_health_says_whether_the_timer_is_alive(self):
+        status, before = self.tick(path='internal/health', method='get')
+        self.assertEqual((status, before['healthy']), (200, False))
+        self.tick()
+        self.assertTrue(self.tick(path='internal/health', method='get')[1]['healthy'])
+        self.clock['now'] = self.clock['now'] + dt.timedelta(minutes=20)
+        self.assertFalse(self.tick(path='internal/health', method='get')[1]['healthy'])
+        self.assertEqual(self.tick('nope', path='internal/health', method='get')[0], 403)
+
+    def test_a_bank_transfer_customer_is_reminded_with_a_link_and_paying_it_extends_the_plan(self):
+        started, done = self.signup_and_pay(channel='transfer')
+        end = self.db.lv2_accounts.find_one({})['access_until']
+        self.clock['now'] = end - dt.timedelta(days=3) + dt.timedelta(minutes=5)
+        self.assertEqual(self.tick()[1]['reminders'], 1)
+        reminder = [m for m in self.mail if 'ends' in m[1]][0]
+        self.assertEqual(reminder[0], 'ada@example.com')
+        link = [w for w in reminder[2].split() if w.startswith('https://checkout.paystack.com/')][0]
+        reference = link.rsplit('/', 1)[1]
+        self.assertEqual(self.paystack.initialized[reference]['channels'], ['bank_transfer', 'bank', 'ussd'])
+        # the customer pays the link from their bank app; Paystack tells the website (the app does not even need to be open)
+        paid_at = self.clock['now'] + dt.timedelta(hours=3)
+        self.clock['now'] = paid_at                                                    # the notice arrives when they pay
+        self.paystack.succeed(reference, channel='bank_transfer', reusable=False, paid_at=paid_at)
+        self.assertEqual(self.webhook({'reference': reference}), ({'success': True}, 200))
+        self.assertEqual(self.db.lv2_accounts.find_one({})['access_until'], paid_at + dt.timedelta(days=30))
+        self.clock['now'] = end - dt.timedelta(days=1)
+        self.assertEqual(self.tick()[1]['reminders'], 0)                               # paid, so no more reminders
+
+    def test_nothing_the_timer_does_can_charge_a_stranger_or_a_laptop_that_is_not_ours(self):
+        self.assertEqual(self.tick()[1]['charged'], 0)                                 # no accounts at all: a quiet no-op
+
+
+class RefundNoticeTests(ApiBase):
+    def test_a_refund_or_chargeback_notice_is_recorded_and_emailed_but_changes_nothing(self):
+        self.signup_and_pay()
+        payment = self.db.lv2_payments.find_one({})
+        before = self.db.lv2_accounts.find_one({})['access_until']
+        with mock.patch.dict(os.environ, {'LAPTOPSEAL_V2_ADMIN_EMAIL': 'victor@example.com'}):
+            for event, shape in (('refund.processed', {'transaction_reference': payment['reference']}),
+                                 ('charge.dispute.create', {'transaction': {'reference': payment['reference']}}),
+                                 ('charge.dispute.resolve', {'reference': payment['reference']})):
+                body, status = self.webhook.on_event({'event': event, 'data': shape})
+                self.assertEqual((status, body['recorded']), (200, True), event)
+        self.assertEqual(self.db.lv2_accounts.find_one({})['access_until'], before)
+        self.assertEqual(self.db.lv2_payments.find_one({})['status'], 'paid')
+        mails = [m for m in self.mail if m[0] == 'victor@example.com']
+        self.assertEqual(len(mails), 3)
+        self.assertIn('Nothing was changed automatically', mails[0][2])
+        self.assertEqual(self.db.lv2_audit.count_documents({'event': 'paystack_refund.processed'}), 1)
+
+    def test_notices_about_other_payments_or_with_no_reference_are_ignored(self):
+        self.signup_and_pay()
+        for data in ({'transaction_reference': 'someone-elses-payment'}, {}, {'transaction': {}}):
+            body, status = self.webhook.on_event({'event': 'refund.processed', 'data': data})
+            self.assertEqual((status, body.get('ignored')), (200, True))
+        with mock.patch.dict(os.environ, {'LAPTOPSEAL_LICENSING_MODE': 'legacy'}):
+            self.assertEqual(self.webhook.on_event({'event': 'refund.processed', 'data': {}})[0]['ignored'], True)
+
+    def test_a_broken_email_service_does_not_break_the_notice(self):
+        self.signup_and_pay()
+        payment = self.db.lv2_payments.find_one({})
+
+        def down(*args):
+            raise RuntimeError('Brevo down')
+        with mock.patch.dict(os.environ, {'LAPTOPSEAL_V2_ADMIN_EMAIL': 'victor@example.com'}):
+            app = Flask(__name__)
+            hook = api.register_v2_api(app, lambda: self.db, down, paystack=self.paystack, signing_key_loader=lambda: self.key,
+                                       now_fn=lambda: self.clock['now'])
+            self.assertEqual(hook.on_event({'event': 'refund.processed', 'data': {'transaction_reference': payment['reference']}})[1], 200)
 
 
 class AccountScreenTests(ApiBase):

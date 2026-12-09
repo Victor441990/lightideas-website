@@ -1860,6 +1860,10 @@ def laptopseal_paystack_webhook():
     transaction = payload.get('data') or {}
     reference = str(transaction.get('reference') or '')
     event_key = str(payload.get('id') or (event or '') + ':' + reference)
+    if event in ('refund.processed', 'charge.dispute.create', 'charge.dispute.resolve'):
+        # LaptopSeal 2.0: a refund or chargeback notice is recorded and emailed to the owner, never acted on automatically.
+        v2_body, v2_status = laptopseal_v2_webhook.on_event(payload)
+        return jsonify(v2_body), v2_status
     if event != 'charge.success' or not safe_reference(reference):
         return jsonify({'success': True, 'ignored': True})
     # LaptopSeal 2.0 payments (flat plan) are handled by their own code; everything else below is unchanged.

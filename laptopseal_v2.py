@@ -322,10 +322,35 @@ def record_payment(db, account, tx, source, now):
         update['card'] = {'token': cipher.encrypt(auth['authorization_code'].encode()).decode(),
                           'last4': str(auth.get('last4') or '')[-4:], 'brand': str(auth.get('brand') or auth.get('card_type') or '').strip(),
                           'reusable': True}
-    db.lv2_accounts.update_one({'_id': account['_id']}, {'$set': update})
+    db.lv2_accounts.update_one({'_id': account['_id']}, {'$set': update, '$unset': {'renewal_failed_at': ''}})
     db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'payment', 'reference': reference,
                              'new': new, 'source': source})
     return new
+
+
+def card_token(account):
+    """The saved card's token, decrypted for ONE charge. None when there is no usable saved card."""
+    card = account.get('card') or {}
+    cipher = _card_cipher()
+    if not card.get('reusable') or not card.get('token') or cipher is None:
+        return None
+    try:
+        return cipher.decrypt(card['token'].encode()).decode()
+    except (InvalidToken, ValueError):
+        return None
+
+
+def reverse_payment(db, reference, now, reason='refund'):
+    """A refunded or charged-back payment stops counting. Access is worked out again from the payments that remain,
+    so refunding one payment never touches the others. Returns the account, or None if the payment is unknown."""
+    payment = db.lv2_payments.find_one_and_update(
+        {'reference': str(reference or ''), 'status': 'paid'}, {'$set': {'status': 'reversed', 'reversed_at': now, 'reversal_reason': reason}})
+    if payment is None:
+        return None
+    db.lv2_accounts.update_one({'_id': payment['account_id']}, {'$set': {'access_until': access_until(db, payment['account_id'])}})
+    db.lv2_audit.insert_one({'at': now, 'account_id': payment['account_id'], 'event': 'payment_reversed', 'reference': reference,
+                             'reason': reason})
+    return db.lv2_accounts.find_one({'_id': payment['account_id']})
 
 
 def fulfil_intent(db, intent, tx, now):

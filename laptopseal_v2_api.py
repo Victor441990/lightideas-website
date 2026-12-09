@@ -3,6 +3,7 @@
 The old licensing routes are not touched. While the mode is anything other than "v2" every route here answers 404.
 """
 import datetime as dt
+import hmac
 import html
 import json
 import os
@@ -12,6 +13,7 @@ import urllib.request
 from flask import Blueprint, jsonify, request
 
 import laptopseal_v2 as v2
+import laptopseal_v2_scheduler as scheduler
 
 PREFIX = '/api/v2'
 HOUR = dt.timedelta(hours=1)
@@ -41,6 +43,12 @@ class PaystackClient:
 
     def verify(self, reference):
         return self._call('GET', '/transaction/verify/' + reference)
+
+    def charge_authorization(self, email, amount, authorization_code, reference, metadata):
+        """Charges a card the customer already saved with us (no customer action). Used only by the renewal timer."""
+        return self._call('POST', '/transaction/charge_authorization', {
+            'email': email, 'amount': amount, 'currency': 'NGN', 'reference': reference,
+            'authorization_code': authorization_code, 'metadata': metadata})
 
 
 def _licensing_on():
@@ -181,6 +189,68 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
         except v2.V2Error:
             return {'success': False, 'error': 'Payment does not match.'}, 400
         return {'success': True}, 200
+
+    # ---------------------------------------------------------------- renewals (called by the outside timer)
+    def renewal_link(account, now):
+        """A fresh Paystack payment page for a customer who renews by bank transfer. Paying it is confirmed by Paystack's own
+        notification, so it works even if LaptopSeal is closed."""
+        reference, _secret = v2.new_intent(db(), account, 'transfer', now)
+        data = paystack.initialize(account['email'], v2.PRICE_KOBO, reference, ['bank_transfer', 'bank', 'ussd'],
+                                   {'product': 'laptopseal_v2', 'account_id': account['_id']})
+        return data['authorization_url']
+
+    def timer_refused():
+        secret = os.environ.get('LAPTOPSEAL_V2_SCHEDULER_SECRET', '')
+        if not secret:
+            return jsonify({'success': False, 'error': 'The renewal timer is not configured.'}), 503
+        supplied = request.headers.get('X-Scheduler-Secret', '')
+        if not hmac.compare_digest(secret.encode('utf-8'), supplied.encode('utf-8')):
+            return jsonify({'success': False, 'error': 'Not allowed.'}), 403
+        return None
+
+    @blueprint.route('/internal/run-renewals', methods=['POST'])
+    def run_renewals():
+        refused = timer_refused()
+        if refused:
+            return refused
+        # Cards are only ever charged when this is switched on. Until launch it stays off and the run just reports.
+        charging = os.environ.get('LAPTOPSEAL_V2_CHARGING', '') == '1'
+        summary = scheduler.run_renewals(db(), paystack, send_email, clock(), charging_enabled=charging, make_link=renewal_link)
+        return jsonify(dict(summary, success=True))
+
+    @blueprint.route('/internal/health')
+    def timer_health():
+        refused = timer_refused()
+        if refused:
+            return refused
+        return jsonify(dict(scheduler.scheduler_status(db(), clock()), success=True))
+
+    def handle_event(payload):
+        """Refund and chargeback notices about a 2.0 payment. They are recorded and emailed to the business owner, and
+        never change anyone's access by themselves: a person decides (and the payment can then be reversed)."""
+        if not _licensing_on():
+            return {'success': True, 'ignored': True}, 200
+        data = payload.get('data') or {}
+        reference = str(data.get('transaction_reference') or (data.get('transaction') or {}).get('reference') or data.get('reference') or '')
+        payment = db().lv2_payments.find_one({'reference': reference}) if reference else None
+        if not payment:
+            return {'success': True, 'ignored': True}, 200
+        event = str(payload.get('event') or '')
+        db().lv2_audit.insert_one({'at': clock(), 'account_id': payment['account_id'], 'event': 'paystack_' + event,
+                                   'reference': reference})
+        admin = os.environ.get('LAPTOPSEAL_V2_ADMIN_EMAIL', '')
+        if admin:
+            try:
+                send_email(admin, 'LaptopSeal 2.0: %s on payment %s' % (event, reference),
+                           '<p>Paystack reported <b>%s</b> for LaptopSeal payment %s (account %s). Nothing was changed automatically.</p>' % (
+                               html.escape(event), html.escape(reference), html.escape(payment['account_id'])),
+                           'Paystack reported %s for LaptopSeal payment %s (account %s). Nothing was changed automatically.' % (
+                               event, reference, payment['account_id']))
+            except Exception:
+                pass
+        return {'success': True, 'recorded': True}, 200
+
+    webhook_outcome.on_event = handle_event
 
     # ---------------------------------------------------------------- sign in and licence
     @blueprint.route('/signin', methods=['POST'])
