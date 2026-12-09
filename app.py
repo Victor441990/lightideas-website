@@ -2492,12 +2492,12 @@ def guide_alias():
 
 
 # ── LaptopSeal installer + auto-update (hosted permanently on GitHub Releases)
-LAPTOPSEAL_LATEST_VERSION = '1.0.14'
-LAPTOPSEAL_SETUP_URL = 'https://github.com/Victor441990/lightideas-website/releases/download/v1.0.14/LaptopSeal_Setup.exe'
+LAPTOPSEAL_LATEST_VERSION = '1.0.15'
+LAPTOPSEAL_SETUP_URL = 'https://github.com/Victor441990/lightideas-website/releases/download/v1.0.15/LaptopSeal_Setup.exe'
 # Fingerprint and size of EXACTLY that file. The desktop updater refuses to install a download that
 # does not match both. Make them with tools/release_fingerprint.py and change all three lines together.
-LAPTOPSEAL_SETUP_SHA256 = '4331fcb08766cedfc749cdf2a8c7a67572f8fcb4553326b5efbdce77cb5b53e2'
-LAPTOPSEAL_SETUP_SIZE = 83936734
+LAPTOPSEAL_SETUP_SHA256 = 'a042e35e39df668561c03f4888ec2272923edb7a7966882b7104eff9403ee764'
+LAPTOPSEAL_SETUP_SIZE = 78442927
 @app.route('/laptopseal/download')
 def laptopseal_download():
     user_agent = request.headers.get('User-Agent', '').lower()
@@ -2513,7 +2513,7 @@ def laptopseal_version():
         'url':     LAPTOPSEAL_SETUP_URL,
         'sha256':  LAPTOPSEAL_SETUP_SHA256,
         'size':    LAPTOPSEAL_SETUP_SIZE,
-        'notes':   "Faster, safer updates: a live progress bar with Cancel and Retry, and the download is checked before it installs. Updating now also works on laptops without a license."
+        'notes':   "Removes the old hardware driver that Windows Defender warned about, so temperature checks no longer trigger antivirus alerts. Clearer SSD wording when a drive does not report its life left, and a local diagnostic log in Settings that records why a check could not run."
     })
 
 from laptopseal_vendor_api import register_vendor_api
