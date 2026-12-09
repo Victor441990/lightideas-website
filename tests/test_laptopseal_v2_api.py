@@ -47,6 +47,11 @@ class FakePaystack:
 
 class ApiBase(unittest.TestCase):
     def setUp(self):
+        # The test database deletes 'expired' entries using the REAL clock. These tests live on a fixed pretend date,
+        # so freeze that clock too, or they would start failing every day.
+        freeze = mock.patch('mongomock.utcnow', return_value=NOW)
+        freeze.start()
+        self.addCleanup(freeze.stop)
         self.db = mongomock.MongoClient()['lv2_api_test']
         self.key = Ed25519PrivateKey.generate()
         self.clock = {'now': NOW}

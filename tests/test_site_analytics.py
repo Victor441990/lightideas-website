@@ -167,6 +167,11 @@ class SummaryTests(unittest.TestCase):
 
 class RateLimitTests(unittest.TestCase):
     def setUp(self):
+        # The test database deletes 'expired' entries by the REAL clock; these tests use a fixed pretend date,
+        # so freeze that clock or they start failing as the real date moves on.
+        freeze = patch('mongomock.utcnow', return_value=NOW)
+        freeze.start()
+        self.addCleanup(freeze.stop)
         self.db = mongomock.MongoClient()['t']
         sa.ensure_indexes(self.db)
 
