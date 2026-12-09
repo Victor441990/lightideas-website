@@ -33,8 +33,48 @@ LAPTOPS = {   # pretend laptops, so one real PC can play several customers' lapt
 }
 
 
-def build_app(paystack, now_offset=None):
-    """The test page plus the real v2 API on an in-memory database. `paystack` can be a fake for automatic tests."""
+class PracticePaystack:
+    """Stands in for Paystack when no test key is used (--practice): the payment link opens a small practice page."""
+
+    def __init__(self, port):
+        self.port, self.created, self.results = port, {}, {}
+
+    def initialize(self, email, amount, reference, channels, metadata):
+        self.created[reference] = {'email': email, 'amount': amount, 'metadata': metadata, 'channels': channels}
+        return {'authorization_url': 'http://127.0.0.1:%d/practice/pay/%s' % (self.port, reference)}
+
+    def verify(self, reference):
+        return self.results.get(reference, {'status': 'abandoned', 'reference': reference})
+
+    def settle(self, reference, action):
+        made = self.created.get(reference)
+        if not made or reference in self.results:
+            return False
+        if action == 'pay':
+            self.results[reference] = {
+                'status': 'success', 'reference': reference, 'amount': made['amount'], 'currency': 'NGN',
+                'channel': 'card' if 'card' in made['channels'] else 'bank_transfer',
+                'paid_at': dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%S.000Z'), 'metadata': made['metadata'],
+                'customer': {'email': made['email']},
+                'authorization': {'authorization_code': 'AUTH_practice', 'reusable': 'card' in made['channels'],
+                                  'last4': '4081', 'brand': 'visa'}}
+        else:
+            self.results[reference] = {'status': 'failed', 'reference': reference, 'gateway_response': 'Declined'}
+        return True
+
+
+PRACTICE_PAGE = ('<!doctype html><meta charset="utf-8"><title>Practice payment</title>'
+                 '<body style="font:16px Segoe UI,Arial;max-width:420px;margin:40px auto;padding:0 16px">'
+                 '<p style="background:#fff4d6;border:1px solid #e0b84a;border-radius:8px;padding:8px 12px"><b>PRACTICE ONLY.</b> '
+                 'Not Paystack. No money moves.</p><h2>Pay N2,000</h2>'
+                 '<form method="post" action="/practice/pay/__REF__/pay"><button style="width:100%;padding:12px;font-size:16px">Pay successfully</button></form><br>'
+                 '<form method="post" action="/practice/pay/__REF__/decline"><button style="width:100%;padding:12px;font-size:16px">Card declined</button></form></body>')
+
+
+def build_app(paystack, now_offset=None, public_key_file=None):
+    """The test page plus the real v2 API on an in-memory database. `paystack` can be a fake for automatic tests.
+    `public_key_file`: where to write the public half of this run's throwaway signing key, so a local copy of the
+    desktop app (in its local test mode) can be told to trust it."""
     import mongomock
     os.environ['LAPTOPSEAL_LICENSING_MODE'] = 'v2'
     os.environ.setdefault('LAPTOPSEAL_V2_PEPPER', secrets.token_hex(16))
@@ -44,6 +84,10 @@ def build_app(paystack, now_offset=None):
 
     db = mongomock.MongoClient()['harness']
     key = Ed25519PrivateKey.generate()
+    if public_key_file:
+        from cryptography.hazmat.primitives import serialization
+        with open(public_key_file, 'wb') as handle:
+            handle.write(key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
     offset = now_offset if now_offset is not None else {'days': 0.0}
     mail = []
 
@@ -121,6 +165,20 @@ def build_app(paystack, now_offset=None):
     @app.route('/harness/usage', methods=['POST'])
     def usage():
         return jsonify({'success': True})
+
+    if isinstance(paystack, PracticePaystack):
+        @app.route('/practice/pay/<reference>')
+        def practice_page(reference):
+            if reference not in paystack.created:
+                return 'Unknown practice payment', 404
+            return PRACTICE_PAGE.replace('__REF__', reference)
+
+        @app.route('/practice/pay/<reference>/<action>', methods=['POST'])
+        def practice_action(reference, action):
+            if action not in ('pay', 'decline') or not paystack.settle(reference, action):
+                return 'Nothing to do', 400
+            return '<!doctype html><meta charset="utf-8"><body style="font:16px Segoe UI;text-align:center;padding:50px"><h2>%s</h2><p>You can close this tab.</p></body>' % (
+                'Payment successful (practice)' if action == 'pay' else 'Card declined (practice)')
 
     return app
 
@@ -228,18 +286,32 @@ refreshState(); setInterval(refreshState,5000);
 </script>"""
 
 
-def main():
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description='LaptopSeal 2.0 local test server (Paystack TEST mode only).')
+    parser.add_argument('--port', type=int, default=PORT)
+    parser.add_argument('--public-key-file', help='write this run\'s public signing key here (for the desktop app\'s test mode)')
+    parser.add_argument('--practice', action='store_true', help='no Paystack and no key: payments use a practice page')
+    parser.add_argument('--key-from-env', action='store_true', help='take the test key from PAYSTACK_TEST_SECRET_KEY instead of asking')
+    args = parser.parse_args(argv)
     print(__doc__)
-    key = getpass.getpass('Paste your Paystack TEST secret key (hidden as you type): ').strip()
-    if key.startswith('sk_live_'):
-        raise SystemExit('That is a LIVE key. Stopped. Use the TEST key only.')
-    if not key.startswith('sk_test_'):
-        raise SystemExit('That does not look like a test secret key (sk_test_...). Stopped.')
-    os.environ['PAYSTACK_SECRET_KEY'] = key
     import laptopseal_v2_api as api
-    app = build_app(api.PaystackClient())
-    print('\nReady. Open this in your browser:  http://127.0.0.1:%d\nTo stop it, press Ctrl+C in this window.\n' % PORT)
-    app.run(host='127.0.0.1', port=PORT, debug=False, use_reloader=False, threaded=True)
+    if args.practice:
+        paystack = PracticePaystack(args.port)
+        print('PRACTICE MODE: no Paystack, no key, no money.')
+    else:
+        key = (os.environ.get('PAYSTACK_TEST_SECRET_KEY', '') if args.key_from_env
+               else getpass.getpass('Paste your Paystack TEST secret key (hidden as you type): ')).strip()
+        if key.startswith('sk_live_'):
+            raise SystemExit('That is a LIVE key. Stopped. Use the TEST key only.')
+        if not key.startswith('sk_test_'):
+            raise SystemExit('That does not look like a test secret key (sk_test_...). Stopped.')
+        os.environ['PAYSTACK_SECRET_KEY'] = key
+        os.environ.pop('PAYSTACK_TEST_SECRET_KEY', None)
+        paystack = api.PaystackClient()
+    app = build_app(paystack, public_key_file=args.public_key_file)
+    print('\nReady. Open this in your browser:  http://127.0.0.1:%d\nTo stop it, press Ctrl+C in this window.\n' % args.port, flush=True)
+    app.run(host='127.0.0.1', port=args.port, debug=False, use_reloader=False, threaded=True)
 
 
 if __name__ == '__main__':

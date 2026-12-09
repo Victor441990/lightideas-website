@@ -3,6 +3,7 @@ import datetime as dt
 import os
 import re
 import subprocess
+import tempfile
 import sys
 import unittest
 from unittest import mock
@@ -113,11 +114,56 @@ class HarnessTests(unittest.TestCase):
         self.assertNotIn('sk_', str(trace))
         self.assertNotIn('AUTH_', str(trace))
 
+    def test_the_public_signing_key_is_written_for_the_desktop_apps_test_mode(self):
+        from cryptography.hazmat.primitives import serialization
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'pub.pem')
+            harness.build_app(self.paystack, {'days': 0.0}, public_key_file=path)
+            public = serialization.load_pem_public_key(open(path, 'rb').read())
+            self.assertEqual(public.__class__.__name__, 'Ed25519PublicKey')
+            self.assertNotIn(b'PRIVATE', open(path, 'rb').read())
+
+    def test_practice_mode_needs_no_key_and_a_real_looking_payment_works_end_to_end(self):
+        practice = harness.PracticePaystack(5050)
+        app = harness.build_app(practice, {'days': 0.0})
+        client = app.test_client()
+        laptop = client.get('/harness/laptop/A').get_json()
+        started = client.post('/api/v2/signup/start', json={'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
+                                                           'pin': '48213', 'channel': 'card'}).get_json()
+        self.assertTrue(started['authorization_url'].startswith('http://127.0.0.1:5050/practice/pay/'))
+        poll = {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': laptop}
+        self.assertEqual(client.post('/api/v2/payment/status', json=poll).get_json()['state'], 'pending')
+        self.assertIn('PRACTICE ONLY', client.get('/practice/pay/' + started['reference']).get_data(as_text=True))
+        self.assertEqual(client.post('/practice/pay/%s/pay' % started['reference']).status_code, 200)
+        done = client.post('/api/v2/payment/status', json=poll).get_json()
+        self.assertEqual(done['state'], 'paid')
+        self.assertTrue(done['account']['auto_renew'])
+        self.assertEqual(client.post('/practice/pay/%s/pay' % started['reference']).status_code, 400)      # only once
+        self.assertEqual(client.get('/practice/pay/nope').status_code, 404)
+
+    def test_a_declined_practice_card_changes_nothing(self):
+        practice = harness.PracticePaystack(5050)
+        client = harness.build_app(practice, {'days': 0.0}).test_client()
+        started = client.post('/api/v2/signup/start', json={'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
+                                                           'pin': '48213', 'channel': 'card'}).get_json()
+        client.post('/practice/pay/%s/decline' % started['reference'])
+        poll = {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': {}}
+        self.assertEqual(client.post('/api/v2/payment/status', json=poll).get_json()['state'], 'failed')
+
+    def test_the_key_can_come_from_the_launcher_and_a_live_key_is_still_refused(self):
+        with mock.patch.dict(os.environ, {'PAYSTACK_TEST_SECRET_KEY': 'sk_live_' + 'x' * 20}), mock.patch('builtins.print'):
+            with self.assertRaises(SystemExit) as caught:
+                harness.main(['--key-from-env'])
+        self.assertIn('LIVE', str(caught.exception))
+        with mock.patch.dict(os.environ, {'PAYSTACK_TEST_SECRET_KEY': 'not-a-key'}), mock.patch('builtins.print'):
+            with self.assertRaises(SystemExit):
+                harness.main(['--key-from-env'])
+
     def test_live_keys_are_refused_before_anything_starts(self):
         for bad in ('sk_live_' + 'x' * 20, 'hello'):
             with mock.patch('getpass.getpass', return_value=bad), mock.patch('builtins.print'):
                 with self.assertRaises(SystemExit):
-                    harness.main()
+                    harness.main([])
         self.assertNotIn('sk_test_', os.environ.get('PAYSTACK_SECRET_KEY', 'x') or 'x')
 
 
