@@ -476,7 +476,10 @@ def issue_licence(account, laptop, private_key, now, raw_components=None):
         raise V2Error('Your plan has ended. Please renew to keep using LaptopSeal.', 402, 'expired',
                       {'access_until': iso(account.get('access_until'))})
     payload = {'version': 2, 'purpose': PURPOSE, 'account_id': account['_id'], 'laptop_id': laptop['_id'],
-               'issued_at': iso(now), 'valid_until': iso(end)}
+               'issued_at': iso(now), 'valid_until': iso(end),
+               # What the customer paid for. valid_until can run up to 24 hours longer (the card retry margin),
+               # so the app shows plan_until to people and uses valid_until only to decide when to lock.
+               'plan_until': iso(account.get('access_until'))}
     if raw_components is not None:
         payload['fp'] = fingerprint_digests(laptop['_id'], raw_components)
     return {'payload': payload, 'signature': base64.urlsafe_b64encode(private_key.sign(_encode(payload))).decode('ascii')}

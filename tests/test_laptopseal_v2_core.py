@@ -225,6 +225,17 @@ class LicenceTests(Base):
         self.assertIsNotNone(v2.verify_licence(lic, self.key.public_key(), NOW, laptop['_id']))
         self.assertNotIn('fp', v2.issue_licence(account, laptop, self.key, NOW)['payload'])    # optional
 
+    def test_the_licence_says_what_was_paid_for_separately_from_when_it_locks(self):
+        card = self.paid_account('c@example.com', '08011111111', channel='card', reusable=True)
+        lap, _ = v2.activate_laptop(self.db, card, HW_A, NOW)
+        payload = v2.issue_licence(card, lap, self.key, NOW)['payload']
+        self.assertEqual(payload['plan_until'], v2.iso(NOW + dt.timedelta(days=30)))
+        self.assertEqual(payload['valid_until'], v2.iso(NOW + dt.timedelta(days=30, hours=24)))      # card retry margin
+        manual = self.paid_account('m@example.com', '08022222222', channel='bank_transfer', reusable=False)
+        lap2, _ = v2.activate_laptop(self.db, manual, HW_B, NOW)
+        payload = v2.issue_licence(manual, lap2, self.key, NOW)['payload']
+        self.assertEqual(payload['plan_until'], payload['valid_until'])
+
     def test_sign_in_and_refresh_licences_include_the_digests(self):
         self.paid_account()
         _a, laptop, lic = v2.sign_in(self.db, 'ada@example.com', '48213', HW_A, self.key, NOW)
