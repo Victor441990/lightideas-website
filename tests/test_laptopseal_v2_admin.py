@@ -355,6 +355,22 @@ class RealSiteTests(unittest.TestCase):
         self.assertNotEqual(reply.status_code, 410)
         self.assertNotEqual(self.client.get('/laptopseal/vendor/purchase').status_code, 302)
 
+    def test_the_old_terms_show_until_2_0_is_on_and_the_new_terms_after(self):
+        old = self.client.get('/terms').get_data(as_text=True)
+        self.assertIn('Reseller', old)
+        self.assertNotIn('5-Digit Code', old)
+        with patch.dict(os.environ, {'LAPTOPSEAL_LICENSING_MODE': 'v2'}):
+            new = self.client.get('/terms').get_data(as_text=True)
+        self.assertEqual(self.client.get('/terms').status_code, 200)
+        for present in ('₦2,000 for 30 days', 'Your Account and Your 5-Digit Code', 'lifetime limit', 'even if you later remove it',
+                        'Your Information and Usage Data', 'turn automatic renewal off', 'quiet check-in', 'computer’s name',
+                        'We do not sell your information', 'ask us to correct or delete'):
+            self.assertIn(present, new, present)
+        for gone in ('Reseller', 'Single', 'license key', '8,000', '30,000', '60,000', 'DRAFT', 'Fair Use', 'suspend', 'change the price',
+                     'AI service', 'do not share', 'draftbar'):
+            self.assertNotIn(gone, new, gone)
+        self.assertIn('/static/js/site-activity.js', new)
+
     def test_the_old_admin_page_links_to_the_new_dashboard(self):
         self.sign_in()
         self.assertIn('/victor-admin/laptopseal-v2', self.client.get('/victor-admin/laptopseal').get_data(as_text=True))

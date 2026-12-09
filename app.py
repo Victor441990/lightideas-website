@@ -2478,7 +2478,8 @@ def laptopseal_apps():
 
 @app.route('/terms')
 def terms_page():
-    return render_template('terms.html')
+    # The Terms for LaptopSeal 2.0 (flat plan, account + 5-digit code) appear only once 2.0 is on sale.
+    return render_template('terms.html' if _licensing_mode_v2() else 'terms_legacy.html')
 
 @app.route('/laptopcare/terms')
 def laptopcare_terms_page():

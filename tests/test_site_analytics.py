@@ -354,7 +354,7 @@ class WhereItIsInstalledTests(unittest.TestCase):
         import pathlib
         carriers = {p.name for p in (pathlib.Path(__file__).resolve().parents[1] / 'templates').glob('*.html')
                     if '/static/js/site-activity.js' in p.read_text(encoding='utf-8-sig')}
-        self.assertEqual(carriers, {'index.html', 'catalog.html', 'laptopseal.html', 'laptopseal_v2.html', 'guide.html', 'terms.html',
+        self.assertEqual(carriers, {'index.html', 'catalog.html', 'laptopseal.html', 'laptopseal_v2.html', 'guide.html', 'terms.html', 'terms_legacy.html',
                                     'save.html', 'join.html', 'links.html'})      # laptopseal_v2.html: the public 2.0 page, no secrets
 
     def test_each_price_button_names_its_plan_and_the_download_links_say_so(self):
