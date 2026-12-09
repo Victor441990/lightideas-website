@@ -19,7 +19,8 @@ HW = {'system_uuid': 'AAAA-1111-UUID', 'board_serial': 'BOARD-SERIAL-9', 'disk_s
       'cpu_id': 'BFEBFBFF000906EA', 'install_id': 'install-aaaaaaaaaaaaaaaa'}
 HW2 = {'system_uuid': 'BBBB-2222-UUID', 'board_serial': 'BOARD-OTHER-1', 'disk_serial': 'DISK-OTHER-5',
        'cpu_id': 'BFEBFBFF000A0000', 'install_id': 'install-bbbbbbbbbbbbbbbb'}
-SIGNUP = {'name': 'Ada Obi', 'email': 'ada@example.com', 'phone': '08031234567', 'pin': '48213', 'channel': 'card'}
+SIGNUP = {'name': 'Ada Obi', 'email': 'ada@example.com', 'phone': '08031234567', 'pin': '48213', 'channel': 'card',
+          'device': 'ada-app-install-0123456789'}
 
 
 class FakePaystack:
@@ -107,6 +108,62 @@ class SignupAndPaymentTests(ApiBase):
         self.assertEqual(done['account']['licence_valid_until'], '2027-01-09T12:00:00Z')    # card: +24h margin
         self.assertTrue(done['account']['auto_renew'])
         self.assertEqual(done['account']['card_last4'], '4081')
+
+    def test_signup_from_an_app_that_sends_no_device_is_refused_with_a_clear_message(self):
+        body = dict(SIGNUP)
+        del body['device']
+        status, answer = self.post('signup/start', body)
+        self.assertEqual((status, answer['code']), (400, 'update_needed'))
+        self.assertEqual(self.db.lv2_accounts.count_documents({}), 0)
+        status, answer = self.post('signup/start', dict(SIGNUP, device='short'))
+        self.assertEqual((status, answer['code']), (400, 'update_needed'))
+
+    def test_a_second_device_cannot_take_over_a_signup_in_progress_and_the_first_can_still_pay(self):
+        status, first = self.post('signup/start', SIGNUP)
+        self.assertEqual(status, 200)
+        status, answer = self.post('signup/start', dict(SIGNUP, name='Intruder', pin='90817', device='intruder-device-0123456789'))
+        self.assertEqual((status, answer['code']), (409, 'signup_in_progress'))
+        self.paystack.succeed(first['reference'])
+        status, done = self.post('payment/status', {'reference': first['reference'], 'poll_secret': first['poll_secret'], 'components': HW})
+        self.assertEqual((status, done['state']), (200, 'paid'))                              # the real customer is not harmed
+        self.assertEqual(self.db.lv2_accounts.find_one({})['name'], 'Ada Obi')
+        self.assertEqual(self.post('signin', {'identifier': 'ada@example.com', 'pin': '90817', 'components': HW})[0], 401)   # intruder's code is not set
+
+    def test_a_payment_whose_account_vanished_tells_the_customer_what_to_do_and_is_not_lost(self):
+        status, first = self.post('signup/start', SIGNUP)
+        self.db.lv2_accounts.delete_many({})
+        self.paystack.succeed(first['reference'])
+        status, answer = self.post('payment/status', {'reference': first['reference'], 'poll_secret': first['poll_secret'], 'components': HW})
+        self.assertEqual((status, answer['code']), (409, 'orphan'))
+        self.assertIn(first['reference'], answer['error'])
+        self.assertEqual(self.db.lv2_audit.count_documents({'event': 'orphan_payment'}), 1)
+
+    def test_very_large_requests_are_refused_before_they_cost_anything(self):
+        big = {'name': 'x' * 300000}
+        response = self.client.post('/api/v2/signup/start', json=big)
+        self.assertEqual(response.status_code, 413)
+        self.assertEqual(self.db.lv2_accounts.count_documents({}), 0)
+        self.assertEqual(self.client.post('/api/v2/usage/upload', json={'licence': {}, 'events': [{'id': 'x' * 300000}]}).status_code, 413)
+
+    def test_an_unexpected_failure_gives_a_plain_message_and_never_leaks_details(self):
+        class Exploding:
+            def initialize(self, *a):
+                raise ZeroDivisionError('secret internal detail 12345')
+        app = Flask(__name__)
+        api.register_v2_api(app, lambda: self.db, lambda *a: True, paystack=Exploding(), signing_key_loader=lambda: self.key,
+                            now_fn=lambda: self.clock['now'])
+        original = v2.create_pending_account
+        def boom(*args, **kwargs):
+            raise KeyError('secret internal detail 12345')
+        with mock.patch.object(v2, 'create_pending_account', boom):
+            with self.assertLogs(app.logger, level='ERROR'):
+                response = app.test_client().post('/api/v2/signup/start', json=SIGNUP)
+        self.assertEqual(response.status_code, 500)
+        text = response.get_data(as_text=True)
+        self.assertIn('Something went wrong', text)
+        self.assertNotIn('secret internal detail', text)
+        self.assertNotIn('Traceback', text)
+        self.assertEqual(app.test_client().get('/api/v2/nope').status_code, 404)             # ordinary 404s still work
 
     def test_the_status_route_tells_the_desktop_app_the_plan_is_open(self):
         response = self.client.get('/api/v2/status')
@@ -478,6 +535,16 @@ class RenewalAndResetTests(ApiBase):
         self.assertEqual((status, fresh['state']), (200, 'paid'))
         self.assertEqual(fresh['account']['access_until'], '2027-02-08T12:00:00Z')
         self.assertEqual(self.db.lv2_laptops.count_documents({}), 1)                       # same laptop recognised
+
+    def test_asking_for_reset_codes_again_and_again_sends_one_email_a_minute_and_five_an_hour(self):
+        self.signup_and_pay()
+        answers = [self.post('pin/reset/start', {'identifier': 'ada@example.com'}) for _ in range(6)]
+        self.assertTrue(all(a == answers[0] for a in answers))                              # identical replies every time
+        self.assertEqual(len([m for m in self.mail if 'reset code' in m[1]]), 1)
+        for minute in range(1, 12):
+            self.clock['now'] = NOW + dt.timedelta(minutes=minute)
+            self.post('pin/reset/start', {'identifier': 'ada@example.com'})
+        self.assertEqual(len([m for m in self.mail if 'reset code' in m[1]]), 5)
 
     def test_forgotten_code_flow_by_email(self):
         self.signup_and_pay()

@@ -66,8 +66,27 @@ class DetailsTests(unittest.TestCase):
         for bad in ('1234', '123456', 'abcde', '12 45', '', None, '12345', '00000', '77777', '54321'):
             self.assertIsNotNone(v2.pin_problem(bad), bad)
 
-    def test_real_code_hashing_is_deliberately_slow(self):
-        self.assertGreaterEqual(v2.PIN_ITERATIONS_DEFAULT, 200_000)
+    def test_code_hashing_is_cheap_enough_that_attackers_cannot_jam_the_website_with_it(self):
+        # The lockouts protect the 5-digit code. A slow hash would only let an attacker keep the website's workers busy.
+        self.assertLessEqual(v2.PIN_ITERATIONS_DEFAULT, 60_000)
+        self.assertGreaterEqual(v2.PIN_ITERATIONS_DEFAULT, 10_000)
+        import hashlib
+        import time
+        started = time.perf_counter()
+        for _ in range(5):
+            hashlib.pbkdf2_hmac('sha256', b'x', b'y' * 16, v2.PIN_ITERATIONS_DEFAULT)
+        self.assertLess((time.perf_counter() - started) / 5, 0.25)
+
+    def test_old_hashes_made_with_a_different_cost_still_check_correctly(self):
+        old_cost = v2.PIN_ITERATIONS
+        try:
+            v2.PIN_ITERATIONS = 200_000
+            stored = v2.hash_pin('48213')
+            v2.PIN_ITERATIONS = 1000
+            self.assertTrue(v2.check_pin(stored, '48213'))
+            self.assertFalse(v2.check_pin(stored, '48214'))
+        finally:
+            v2.PIN_ITERATIONS = old_cost
 
     def test_code_is_stored_hashed_and_checks_correctly(self):
         stored = v2.hash_pin('48213')
@@ -76,6 +95,54 @@ class DetailsTests(unittest.TestCase):
         self.assertFalse(v2.check_pin(stored, '48214'))
         self.assertNotEqual(v2.hash_pin('48213'), stored)       # fresh salt every time
         self.assertFalse(v2.check_pin('garbage', '48213'))
+
+
+class SignupProtectionTests(Base):
+    """A half-finished sign-up must not be deleted by someone else, and a payment must never be lost."""
+    D1, D2 = 'device-one-0123456789', 'device-two-0123456789'
+
+    def test_another_device_cannot_take_over_a_sign_up_that_is_still_open(self):
+        v2.create_pending_account(self.db, 'Ada', 'ada@example.com', '08031234567', '48213', NOW, self.D1)
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.create_pending_account(self.db, 'Not Ada', 'ada@example.com', '08099999999', '90817', NOW + dt.timedelta(minutes=5), self.D2)
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, 'signup_in_progress'))
+        with self.assertRaises(v2.V2Error):                                         # also by phone number
+            v2.create_pending_account(self.db, 'Not Ada', 'other@example.com', '08031234567', '90817', NOW + dt.timedelta(minutes=5), self.D2)
+        still = self.db.lv2_accounts.find_one({'email': 'ada@example.com'})
+        self.assertEqual(still['name'], 'Ada')
+        self.assertTrue(v2.check_pin(still['pin_hash'], '48213'))                    # nobody changed her code
+
+    def test_the_same_device_can_start_again_and_a_forgotten_sign_up_can_be_replaced_after_30_minutes(self):
+        v2.create_pending_account(self.db, 'Ada', 'ada@example.com', '08031234567', '48213', NOW, self.D1)
+        again = v2.create_pending_account(self.db, 'Ada Obi', 'ada@example.com', '08031234567', '90817', NOW + dt.timedelta(minutes=2), self.D1)
+        self.assertEqual(self.db.lv2_accounts.count_documents({}), 1)
+        self.assertTrue(v2.check_pin(again['pin_hash'], '90817'))
+        v2.create_pending_account(self.db, 'Someone Else', 'ada@example.com', '08031234567', '73519', NOW + dt.timedelta(minutes=33), self.D2)
+        self.assertEqual(self.db.lv2_accounts.find_one({'email': 'ada@example.com'})['name'], 'Someone Else')
+
+    def test_a_payment_for_an_account_that_no_longer_exists_is_recorded_loudly_not_lost(self):
+        account = v2.create_pending_account(self.db, 'Ada', 'ada@example.com', '08031234567', '48213', NOW, self.D1)
+        reference, _secret = v2.new_intent(self.db, account, 'card', NOW)
+        intent = self.db.lv2_intents.find_one({'reference': reference})
+        self.db.lv2_accounts.delete_one({'_id': account['_id']})
+        tx = {'status': 'success', 'reference': reference, 'amount': 200000, 'currency': 'NGN', 'channel': 'card',
+              'metadata': {'product': 'laptopseal_v2', 'account_id': account['_id']}, 'customer': {'email': 'ada@example.com'}}
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.fulfil_intent(self.db, intent, tx, NOW)
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, 'orphan'))
+        self.assertIn(reference, caught.exception.message)                           # the customer is given the reference to quote
+        self.assertEqual(self.db.lv2_intents.find_one({'reference': reference})['state'], 'orphan_paid')
+        self.assertEqual(self.db.lv2_audit.count_documents({'event': 'orphan_payment', 'reference': reference}), 1)
+
+    def test_a_failed_payment_for_a_missing_account_is_just_an_error_not_an_orphan(self):
+        account = v2.create_pending_account(self.db, 'Ada', 'ada@example.com', '08031234567', '48213', NOW, self.D1)
+        reference, _secret = v2.new_intent(self.db, account, 'card', NOW)
+        intent = self.db.lv2_intents.find_one({'reference': reference})
+        self.db.lv2_accounts.delete_one({'_id': account['_id']})
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.fulfil_intent(self.db, intent, {'status': 'failed', 'reference': reference}, NOW)
+        self.assertNotEqual(caught.exception.code, 'orphan')
+        self.assertEqual(self.db.lv2_audit.count_documents({'event': 'orphan_payment'}), 0)
 
 
 class AccountAndPaymentTests(Base):
@@ -410,6 +477,29 @@ class PinResetTests(Base):
                 v2.confirm_pin_reset(self.db, 'ada@example.com', '999999' if codes[0] != '999999' else '999998', '90817', NOW)
         with self.assertRaises(v2.V2Error):
             v2.confirm_pin_reset(self.db, 'ada@example.com', codes[0], '90817', NOW)
+
+
+class ResetFloodingTests(Base):
+    def test_reset_emails_cannot_be_used_to_flood_a_customers_inbox(self):
+        self.paid_account()
+        sent = []
+        send = lambda account, code: sent.append(code)
+        v2.start_pin_reset(self.db, 'ada@example.com', NOW, send)
+        v2.start_pin_reset(self.db, 'ada@example.com', NOW + dt.timedelta(seconds=30), send)       # too soon: nothing
+        self.assertEqual(len(sent), 1)
+        for minutes in range(1, 12):
+            v2.start_pin_reset(self.db, 'ada@example.com', NOW + dt.timedelta(minutes=minutes), send)
+        self.assertEqual(len(sent), 5)                                                             # five in the first hour, no more
+        v2.start_pin_reset(self.db, 'ada@example.com', NOW + dt.timedelta(hours=2), send)
+        self.assertEqual(len(sent), 6)                                                             # and normal service later
+
+    def test_the_throttling_looks_the_same_from_outside_as_an_unknown_account(self):
+        self.paid_account()
+        calls = []
+        v2.start_pin_reset(self.db, 'ada@example.com', NOW, lambda a, c: calls.append(c))
+        answer_throttled = v2.start_pin_reset(self.db, 'ada@example.com', NOW + dt.timedelta(seconds=5), lambda a, c: calls.append(c))
+        answer_unknown = v2.start_pin_reset(self.db, 'nobody@example.com', NOW, lambda a, c: calls.append(c))
+        self.assertEqual((answer_throttled, answer_unknown), (None, None))
 
 
 class LaptopTests(Base):

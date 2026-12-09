@@ -23,8 +23,14 @@ MAX_LAPTOPS = 50
 FLAG_NEW_LAPTOPS_7D = 10
 FLAG_TOTAL_LAPTOPS = 40
 PURPOSE = 'lv2-licence'
-PIN_ITERATIONS_DEFAULT = 200_000
+# The 5-digit code is protected by lockouts and rate limits, not by slow hashing (100,000 possible codes can be tried offline
+# at any hashing speed). A slow hash only lets attackers tie up the website's workers, so it is kept cheap: about 50 ms
+# on a laptop instead of 450 ms. Stored hashes remember their own iteration count, so this can change at any time.
+PIN_ITERATIONS_DEFAULT = 30_000
 PIN_ITERATIONS = PIN_ITERATIONS_DEFAULT      # tests may lower this; the default is what ships
+SIGNUP_HOLD = dt.timedelta(minutes=30)      # a half-finished sign-up cannot be taken over by another device for this long
+RESET_COOLDOWN = dt.timedelta(seconds=60)
+RESET_EMAILS_PER_HOUR = 5
 COMPONENT_NAMES = ('system_uuid', 'board_serial', 'disk_serial', 'cpu_id')
 MIN_COMPONENT_MATCHES = 2
 USAGE_BATCH_LIMIT = 200
@@ -221,8 +227,12 @@ def find_account(db, identifier):
     return db.lv2_accounts.find_one({'phone': phone}) if phone else None
 
 
-def create_pending_account(db, name, email, phone, pin, now):
-    """Starts sign-up. An account is not usable until its first payment is confirmed."""
+def create_pending_account(db, name, email, phone, pin, now, device=None):
+    """Starts sign-up. An account is not usable until its first payment is confirmed.
+
+    `device` identifies the app instance making the request. A sign-up that is still open (someone may be paying right now)
+    can only be replaced by the SAME device, or by anyone once it is 30 minutes old. Without this, a second sign-up using the
+    same email would delete the first one, and the first person could pay and then find no account to unlock."""
     name, email, phone = clean_name(name), normalise_email(email), normalise_phone(phone)
     if not name:
         raise V2Error('Please enter your name.')
@@ -237,8 +247,15 @@ def create_pending_account(db, name, email, phone, pin, now):
         other = db.lv2_accounts.find_one({field: value})
         if other and other.get('status') == 'active':
             raise V2Error('An account with this %s already exists. Please sign in instead.' % field, 409, 'exists')
+    device_hash = _digest('signup-device', device) if device else None
+    for field, value in (('email', email), ('phone', phone)):
+        for open_signup in db.lv2_accounts.find({field: value, 'status': 'pending'}):
+            same_device = device_hash is None or open_signup.get('device') == device_hash
+            if not same_device and now - open_signup['created_at'] < SIGNUP_HOLD:
+                raise V2Error('A sign-up with these details is already in progress. Please finish paying, or try again in about 30 minutes.',
+                              409, 'signup_in_progress')
     fields = {'name': name, 'email': email, 'phone': phone, 'pin_hash': hash_pin(pin), 'status': 'pending',
-              'auto_renew': False, 'laptop_count': 0, 'created_at': now}
+              'auto_renew': False, 'laptop_count': 0, 'created_at': now, 'device': device_hash}
     for field, value in (('email', email), ('phone', phone)):
         db.lv2_accounts.delete_many({field: value, 'status': 'pending'})
     account_id = 'acct_' + secrets.token_hex(10)
@@ -355,6 +372,13 @@ def reverse_payment(db, reference, now, reason='refund'):
 
 def fulfil_intent(db, intent, tx, now):
     account = db.lv2_accounts.find_one({'_id': intent['account_id']})
+    if not account and tx.get('status') == 'success':
+        # Money was taken but the account it was for no longer exists. Never lose that silently: record it so it shows on
+        # the admin dashboard, and tell the customer to contact us.
+        db.lv2_intents.update_one({'_id': intent['_id']}, {'$set': {'state': 'orphan_paid'}})
+        db.lv2_audit.insert_one({'at': now, 'account_id': intent['account_id'], 'event': 'orphan_payment', 'reference': intent['reference']})
+        raise V2Error('We received your payment but could not find the account it was for. Please contact us on WhatsApp with this payment '
+                      'reference: %s' % intent['reference'], 409, 'orphan')
     if not account or not transaction_matches(tx, intent['reference'], account):
         raise V2Error('Payment could not be confirmed.', 400)
     record_payment(db, account, tx, 'signup' if account.get('status') == 'pending' else 'renewal', now)
@@ -608,9 +632,14 @@ def start_pin_reset(db, identifier, now, send_code):
     account = find_account(db, identifier)
     if account is None or account.get('status') != 'active':
         return
+    previous = db.lv2_resets.find_one({'_id': account['_id']})
+    if previous and now - previous.get('issued_at', now - RESET_COOLDOWN) < RESET_COOLDOWN:
+        return                                                  # one email a minute at most, whoever is asking
+    if not rate_ok(db, 'reset-account', account['_id'], RESET_EMAILS_PER_HOUR, dt.timedelta(hours=1), now):
+        return                                                  # and five an hour: the customer's inbox is protected
     code = '%06d' % secrets.randbelow(1000000)
     db.lv2_resets.replace_one({'_id': account['_id']}, {
-        '_id': account['_id'], 'code_hash': _digest('reset', account['_id'], code), 'tries': 0,
+        '_id': account['_id'], 'code_hash': _digest('reset', account['_id'], code), 'tries': 0, 'issued_at': now,
         'expires_at': now + dt.timedelta(minutes=15)}, upsert=True)
     send_code(account, code)
 

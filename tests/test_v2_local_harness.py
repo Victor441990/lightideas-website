@@ -54,7 +54,7 @@ class HarnessTests(unittest.TestCase):
     def test_signup_pay_signin_account_and_time_travel_through_the_page(self):
         laptop_a = self.client.get('/harness/laptop/A').get_json()
         _s, started = self.post('/api/v2/signup/start', {'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
-                                                         'pin': '48213', 'channel': 'card'})
+                                                         'pin': '48213', 'device': 'harness-test-device-1234', 'channel': 'card'})
         self.pay(started['reference'])
         _s, done = self.post('/api/v2/payment/status', {'reference': started['reference'], 'poll_secret': started['poll_secret'],
                                                         'components': laptop_a, 'label': 'Laptop A'})
@@ -71,7 +71,7 @@ class HarnessTests(unittest.TestCase):
         status, answer = self.post('/api/v2/signin', {'identifier': 't@example.com', 'pin': '48213', 'components': laptop_a})
         self.assertEqual((status, answer['code']), (402, 'expired'))
         # renewing while time-travelled starts the new 30 days at the pretend "now", not at the real time
-        _s, renew = self.post('/api/v2/pay/renew', {'identifier': 't@example.com', 'pin': '48213', 'channel': 'transfer'})
+        _s, renew = self.post('/api/v2/pay/renew', {'identifier': 't@example.com', 'pin': '48213', 'device': 'harness-test-device-1234', 'channel': 'transfer'})
         self.pay(renew['reference'], 'transfer')
         _s, fresh = self.post('/api/v2/payment/status', {'reference': renew['reference'], 'poll_secret': renew['poll_secret'], 'components': laptop_a})
         self.assertEqual(fresh['state'], 'paid')
@@ -84,7 +84,7 @@ class HarnessTests(unittest.TestCase):
         a = self.client.get('/harness/laptop/A').get_json()
         swapped = self.client.get('/harness/laptop/A-newssd').get_json()
         cheap = self.client.get('/harness/laptop/cheap').get_json()
-        _s, started = self.post('/api/v2/signup/start', {'name': 'Test', 'email': 't@example.com', 'phone': '08031234567', 'pin': '48213', 'channel': 'card'})
+        _s, started = self.post('/api/v2/signup/start', {'name': 'Test', 'email': 't@example.com', 'phone': '08031234567', 'pin': '48213', 'device': 'harness-test-device-1234', 'channel': 'card'})
         self.pay(started['reference'])
         first = self.post('/api/v2/payment/status', {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': a})[1]
         again = self.post('/api/v2/signin', {'identifier': 't@example.com', 'pin': '48213', 'components': swapped})[1]
@@ -94,7 +94,7 @@ class HarnessTests(unittest.TestCase):
         self.assertNotEqual(junk['laptop_id'], first['laptop_id'])
 
     def test_the_troubleshooting_panel_shows_what_paystack_was_asked_and_what_it_answered_with_no_secrets(self):
-        _s, started = self.post('/api/v2/signup/start', {'name': 'Tee Customer', 'email': 't@example.com', 'phone': '08031234567', 'pin': '48213', 'channel': 'card'})
+        _s, started = self.post('/api/v2/signup/start', {'name': 'Tee Customer', 'email': 't@example.com', 'phone': '08031234567', 'pin': '48213', 'device': 'harness-test-device-1234', 'channel': 'card'})
         poll = {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': self.client.get('/harness/laptop/A').get_json()}
         self.post('/api/v2/payment/status', poll)
         self.post('/api/v2/payment/status', poll)                      # same answer twice: shown once
@@ -102,7 +102,7 @@ class HarnessTests(unittest.TestCase):
         self.post('/api/v2/payment/status', poll)
         # a renewal link made while pretending to be 31 days ahead sends Paystack exactly the same request
         self.post('/harness/time', {'days': 31})
-        _s, renew = self.post('/api/v2/pay/renew', {'identifier': 't@example.com', 'pin': '48213', 'channel': 'card'})
+        _s, renew = self.post('/api/v2/pay/renew', {'identifier': 't@example.com', 'pin': '48213', 'device': 'harness-test-device-1234', 'channel': 'card'})
         trace = self.client.get('/harness/state').get_json()['paystack_trace']
         texts = [t['what'] for t in trace]
         self.assertEqual(len([t for t in texts if t.startswith('Payment link created')]), 2)
@@ -129,7 +129,7 @@ class HarnessTests(unittest.TestCase):
         client = app.test_client()
         laptop = client.get('/harness/laptop/A').get_json()
         started = client.post('/api/v2/signup/start', json={'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
-                                                           'pin': '48213', 'channel': 'card'}).get_json()
+                                                           'pin': '48213', 'device': 'harness-test-device-1234', 'channel': 'card'}).get_json()
         self.assertTrue(started['authorization_url'].startswith('http://127.0.0.1:5050/practice/pay/'))
         poll = {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': laptop}
         self.assertEqual(client.post('/api/v2/payment/status', json=poll).get_json()['state'], 'pending')
@@ -147,7 +147,7 @@ class HarnessTests(unittest.TestCase):
         client = app.test_client()
         laptop = client.get('/harness/laptop/A').get_json()
         started = client.post('/api/v2/signup/start', json={'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
-                                                           'pin': '48213', 'channel': 'card'}).get_json()
+                                                           'pin': '48213', 'device': 'harness-test-device-1234', 'channel': 'card'}).get_json()
         client.post('/practice/pay/%s/pay' % started['reference'])
         client.post('/api/v2/payment/status', json={'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': laptop})
         return client
@@ -208,7 +208,7 @@ class HarnessTests(unittest.TestCase):
         client = harness.build_app(practice, {'days': 0.0}).test_client()
         laptop = client.get('/harness/laptop/A').get_json()
         started = client.post('/api/v2/signup/start', json={'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
-                                                           'pin': '48213', 'channel': 'transfer'}).get_json()
+                                                           'pin': '48213', 'device': 'harness-test-device-1234', 'channel': 'transfer'}).get_json()
         client.post('/practice/pay/%s/pay' % started['reference'])
         client.post('/api/v2/payment/status', json={'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': laptop})
         self.jump(client, -72)
@@ -221,7 +221,7 @@ class HarnessTests(unittest.TestCase):
         practice = harness.PracticePaystack(5050)
         client = harness.build_app(practice, {'days': 0.0}).test_client()
         started = client.post('/api/v2/signup/start', json={'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
-                                                           'pin': '48213', 'channel': 'card'}).get_json()
+                                                           'pin': '48213', 'device': 'harness-test-device-1234', 'channel': 'card'}).get_json()
         client.post('/practice/pay/%s/decline' % started['reference'])
         poll = {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': {}}
         self.assertEqual(client.post('/api/v2/payment/status', json=poll).get_json()['state'], 'failed')

@@ -316,7 +316,7 @@ async function api(path,body){const r=await fetch('/api/v2/'+path,{method:'POST'
  const j=await r.json().catch(()=>({})); $('raw').textContent=path+'  ->  HTTP '+r.status+'\n'+JSON.stringify(j,null,2).replace(/"signature": "[^"]+"/,'"signature": "…"'); return [r.status,j];}
 async function comps(sel){const n=$(sel).value; lastLaptop=n; return (await fetch('/harness/laptop/'+n)).json();}
 function say(id,text,cls){$(id).innerHTML='<span class="'+(cls||'')+'">'+text+'</span>';}
-async function signup(){say('su_out','Starting…'); const [s,j]=await api('signup/start',{name:$('su_name').value,email:$('su_email').value,phone:$('su_phone').value,pin:$('su_pin').value,channel:$('su_channel').value});
+async function signup(){say('su_out','Starting…'); const [s,j]=await api('signup/start',{name:$('su_name').value,email:$('su_email').value,phone:$('su_phone').value,pin:$('su_pin').value,device:'harness-page-device-0000',channel:$('su_channel').value});
  if(!j.success){say('su_out',j.error||'Could not start','bad');return;}
  window.open(j.authorization_url,'_blank'); say('su_out','Paystack opened in a new tab. Pay with a test card. This page unlocks by itself afterwards… <br>'+j.auto_renew_note);
  const components=await comps('su_laptop'); clearInterval(poll); let tries=0;

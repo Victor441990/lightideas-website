@@ -11,11 +11,13 @@ import urllib.error
 import urllib.request
 
 from flask import Blueprint, jsonify, request
+from werkzeug.exceptions import HTTPException
 
 import laptopseal_v2 as v2
 import laptopseal_v2_scheduler as scheduler
 
 PREFIX = '/api/v2'
+MAX_REQUEST_BYTES = 256 * 1024
 HOUR = dt.timedelta(hours=1)
 
 
@@ -79,6 +81,9 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
     def _guard():
         if not _licensing_on():
             return jsonify({'success': False, 'error': 'Not found.'}), 404
+        # Nothing here needs a big request. Refusing large ones early stops anyone using these routes to hog memory.
+        if request.content_length and request.content_length > MAX_REQUEST_BYTES:
+            return jsonify({'success': False, 'error': 'That request is too large.'}), 413
 
     @blueprint.errorhandler(v2.V2Error)
     def _problem(error):
@@ -87,6 +92,14 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
             body['code'] = error.code
         body.update(error.extra)
         return jsonify(body), error.status
+
+    @blueprint.errorhandler(Exception)
+    def _unexpected(error):
+        """Anything we did not foresee: a plain message for the customer, the details only in our own log."""
+        if isinstance(error, HTTPException):
+            return error
+        app.logger.exception('LaptopSeal 2.0 request failed: %s %s', request.method, request.path)
+        return jsonify({'success': False, 'error': 'Something went wrong on our side. Please try again in a moment.'}), 500
 
     def body():
         data = request.get_json(silent=True)
@@ -135,7 +148,10 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
     def signup_start():
         limit('signup', 10)
         data, now = body(), clock()
-        account = v2.create_pending_account(db(), data.get('name'), data.get('email'), data.get('phone'), data.get('pin'), now)
+        device = str(data.get('device') or '')
+        if len(device) < 16:
+            raise v2.V2Error('Please update LaptopSeal to the latest version and try again.', 400, 'update_needed')
+        account = v2.create_pending_account(db(), data.get('name'), data.get('email'), data.get('phone'), data.get('pin'), now, device)
         return jsonify(start_payment(account, data.get('channel'), now))
 
     @blueprint.route('/pay/renew', methods=['POST'])

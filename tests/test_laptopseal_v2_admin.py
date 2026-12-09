@@ -120,6 +120,11 @@ class OverviewTests(Base):
         self.assertEqual((data['stats']['laptops_used'], data['stats']['laptops_active'], data['stats']['usage_events_7d']), (2, 1, 3))
         self.assertEqual(data['usage_by_check'], [{'check': 'temperature', 'events': 2}, {'check': 'ssd', 'events': 1}])
 
+    def test_a_payment_that_lost_its_account_is_counted_so_it_cannot_be_missed(self):
+        self.assertEqual(admin.overview(self.db, NOW)['stats']['orphan_payments'], 0)
+        self.db.lv2_audit.insert_one({'at': NOW, 'account_id': 'acct_gone', 'event': 'orphan_payment', 'reference': 'lv2-x'})
+        self.assertEqual(admin.overview(self.db, NOW)['stats']['orphan_payments'], 1)
+
     def test_the_timer_light_reflects_the_last_run(self):
         sched.run_renewals(self.db, object(), lambda *a: True, NOW)
         self.assertTrue(admin.overview(self.db, NOW + dt.timedelta(minutes=5))['timer']['healthy'])

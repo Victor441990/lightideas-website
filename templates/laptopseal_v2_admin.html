@@ -105,7 +105,7 @@ async function load() {
     const s = d.stats; const st = $('stats'); st.innerHTML = '';
     [['Accounts', s.accounts, ''], ['Plans running', s.plans_running, 'green'], ['Plans ended', s.plans_ended, s.plans_ended ? 'red' : ''], ['Ending in 7 days', s.expiring_soon, s.expiring_soon ? 'amber' : ''],
      ['Renewals in trouble', s.renewal_attention, s.renewal_attention ? 'red' : ''], ['Flagged accounts', s.flagged, s.flagged ? 'amber' : ''],
-     ['Laptop places used', s.laptops_used, ''], ['Laptops active', s.laptops_active, ''], ['Checks run (7 days)', s.usage_events_7d, ''],
+     ['Paid but no account', s.orphan_payments, s.orphan_payments ? 'red' : ''], ['Laptop places used', s.laptops_used, ''], ['Laptops active', s.laptops_active, ''], ['Checks run (7 days)', s.usage_events_7d, ''],
      ['Revenue today', naira(s.revenue.today), 'green'], ['Revenue 7 days', naira(s.revenue.week), 'green'], ['Revenue 30 days', naira(s.revenue.month), 'green'], ['Revenue all time', naira(s.revenue.all), 'green']]
         .forEach(([label, num, cls]) => { const box = el('div', null, 'stat ' + cls); box.appendChild(el('div', num, 'num')); box.appendChild(el('div', label, 'lbl')); st.appendChild(box); });
 
