@@ -92,6 +92,27 @@ class HarnessTests(unittest.TestCase):
         self.assertTrue(junk['success'])
         self.assertNotEqual(junk['laptop_id'], first['laptop_id'])
 
+    def test_the_troubleshooting_panel_shows_what_paystack_was_asked_and_what_it_answered_with_no_secrets(self):
+        _s, started = self.post('/api/v2/signup/start', {'name': 'Tee Customer', 'email': 't@example.com', 'phone': '08031234567', 'pin': '48213', 'channel': 'card'})
+        poll = {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': self.client.get('/harness/laptop/A').get_json()}
+        self.post('/api/v2/payment/status', poll)
+        self.post('/api/v2/payment/status', poll)                      # same answer twice: shown once
+        self.pay(started['reference'])
+        self.post('/api/v2/payment/status', poll)
+        # a renewal link made while pretending to be 31 days ahead sends Paystack exactly the same request
+        self.post('/harness/time', {'days': 31})
+        _s, renew = self.post('/api/v2/pay/renew', {'identifier': 't@example.com', 'pin': '48213', 'channel': 'card'})
+        trace = self.client.get('/harness/state').get_json()['paystack_trace']
+        texts = [t['what'] for t in trace]
+        self.assertEqual(len([t for t in texts if t.startswith('Payment link created')]), 2)
+        self.assertTrue(any('status=success' in t for t in texts))
+        self.assertEqual(len([t for t in texts if 'status=abandoned' in t]), 1)
+        links = [t for t in texts if t.startswith('Payment link created')]
+        self.assertIn('N2000, only card, pretend days ahead: 0.0', links[0])
+        self.assertIn('N2000, only card, pretend days ahead: 31.0', links[1])
+        self.assertNotIn('sk_', str(trace))
+        self.assertNotIn('AUTH_', str(trace))
+
     def test_live_keys_are_refused_before_anything_starts(self):
         for bad in ('sk_live_' + 'x' * 20, 'hello'):
             with mock.patch('getpass.getpass', return_value=bad), mock.patch('builtins.print'):

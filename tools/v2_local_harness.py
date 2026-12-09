@@ -50,13 +50,28 @@ def build_app(paystack, now_offset=None):
     def now():
         return v2.utcnow() + dt.timedelta(days=offset['days'])
 
+    trace = []          # what we sent Paystack and what it answered, for troubleshooting (nothing secret in it)
+    last_seen = {}
+
     class TimeAwarePaystack:
         """Pretend-days-later testing: Paystack stamps real time, so we restamp it with the pretend time."""
-        def initialize(self, *args):
-            return paystack.initialize(*args)
+        def initialize(self, email, amount, reference, channels, metadata):
+            try:
+                result = paystack.initialize(email, amount, reference, channels, metadata)
+            except Exception as error:
+                trace.append({'at': v2.iso(v2.utcnow()), 'what': 'We asked Paystack for a payment link and it REFUSED: ' + str(error)[:120], 'reference': reference})
+                raise
+            trace.append({'at': v2.iso(v2.utcnow()), 'reference': reference,
+                          'what': 'Payment link created: %s, N%s, only %s, pretend days ahead: %s' % (email, amount // 100, '/'.join(channels), offset['days'])})
+            return result
 
         def verify(self, reference):
             tx = dict(paystack.verify(reference))
+            seen = (tx.get('status'), tx.get('gateway_response'))
+            if last_seen.get(reference) != seen:
+                last_seen[reference] = seen
+                trace.append({'at': v2.iso(v2.utcnow()), 'reference': reference,
+                              'what': 'Paystack says: status=%s, message="%s", channel=%s' % (tx.get('status'), tx.get('gateway_response'), tx.get('channel'))})
             if tx.get('status') == 'success' and offset['days']:
                 tx['paid_at'] = now().isoformat() + 'Z'
             return tx
@@ -89,7 +104,7 @@ def build_app(paystack, now_offset=None):
         payments = [{'reference': p['reference'], 'channel': p.get('channel'), 'paid_at': v2.iso(p['paid_at']), 'period_end': v2.iso(p['period_end']), 'source': p['source']}
                     for p in db.lv2_payments.find({}).sort('paid_at', 1)]
         usage = db.lv2_usage.count_documents({})
-        return jsonify({'now': v2.iso(clock), 'days_ahead': offset['days'], 'accounts': accounts, 'payments': payments, 'mail': mail[-12:], 'usage_events': usage})
+        return jsonify({'now': v2.iso(clock), 'days_ahead': offset['days'], 'accounts': accounts, 'payments': payments, 'mail': mail[-12:], 'usage_events': usage, 'paystack_trace': trace[-14:]})
 
     @app.route('/harness/time', methods=['POST'])
     def set_time():
@@ -167,6 +182,7 @@ PAGE = r"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="w
  <div id="rn_out" class="note"></div></section>
 
 <section><h2>What the server holds (what you will see on the dashboard)</h2><div id="state"></div></section>
+<section><h2>What Paystack said (for troubleshooting)</h2><div id="trace" class="note"></div></section>
 <section><h2>Emails that would have been sent</h2><div id="mail" class="note"></div></section>
 <section><h2>Last response (technical)</h2><pre id="raw">–</pre></section>
 </main>
@@ -206,6 +222,7 @@ async function refreshState(){const s=await fetch('/harness/state').then(r=>r.js
  s.accounts.forEach(a=>h+='<tr><td>'+a.name+'<br>'+a.email+'</td><td>'+a.status+'</td><td>'+(a.access_until||'–')+'</td><td>'+(a.licence_valid_until||'–')+'</td><td>'+(a.auto_renew?'ON ('+a.card+')':'off')+'</td><td>'+a.laptops+'</td><td>'+(a.flags.join(', ')||'–')+'</td></tr>');
  h+='</table><br><table><tr><th>Payment</th><th>How</th><th>Paid</th><th>This payment\'s 30 days end</th><th>Type</th></tr>';
  s.payments.forEach(p=>h+='<tr><td>'+p.reference+'</td><td>'+p.channel+'</td><td>'+p.paid_at+'</td><td>'+p.period_end+'</td><td>'+p.source+'</td></tr>'); $('state').innerHTML=h+'</table>';
+ $('trace').innerHTML=s.paystack_trace.length?'<table><tr><th>Time</th><th>Payment</th><th>What happened</th></tr>'+s.paystack_trace.map(t=>'<tr><td>'+t.at+'</td><td>'+t.reference+'</td><td>'+t.what+'</td></tr>').join('')+'</table>':'Nothing yet.';
  $('mail').innerHTML=s.mail.length?s.mail.map(m=>'<p><b>'+m.subject+'</b> → '+m.to+'<br>'+m.text.replace(/\n/g,'<br>')+'</p>').join(''):'None yet.';}
 refreshState(); setInterval(refreshState,5000);
 </script>"""
