@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LaptopSeal - Laptop Diagnostic Tool | Light Ideas Technology</title>
+    <meta name="description" content="LaptopSeal tests the battery, storage, memory, processor, screen, ports and more on any Windows laptop. Download free. ₦2,000 a month, activated inside the app.">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #000; color: #FFD700; font-family: 'Segoe UI', sans-serif; min-height: 100vh; }
+        a { color: inherit; }
+
+        .nav { display: flex; justify-content: space-between; align-items: center; padding: 16px 40px; border-bottom: 1px solid #1a1a1a; position: sticky; top: 0; background: #000; z-index: 100; }
+        .nav-brand { font-size: 20px; font-weight: 700; letter-spacing: .06em; color: #FFD700; text-decoration: none; }
+        .nav-sub { font-size: 11px; color: #555; letter-spacing: .1em; display: block; font-weight: 400; }
+        .btn { display: inline-block; background: #FFD700; color: #000; border: none; padding: 14px 34px; border-radius: 999px; font-size: 1em; font-weight: 700; cursor: pointer; text-decoration: none; letter-spacing: .5px; }
+        .btn:hover { background: #e6b800; }
+        .btn.small { padding: 10px 24px; font-size: .9em; }
+
+        .hero { text-align: center; padding: 70px 20px 40px; max-width: 820px; margin: 0 auto; }
+        .badge { display: inline-block; background: #1a1a00; border: 1px solid #FFD700; border-radius: 999px; padding: 6px 20px; font-size: .72em; letter-spacing: 2px; margin-bottom: 24px; }
+        h1 { font-size: 2.6em; line-height: 1.15; margin-bottom: 18px; letter-spacing: 1px; }
+        .lead { color: #bbb; font-size: 1.1em; line-height: 1.7; max-width: 640px; margin: 0 auto; }
+
+        .price-card { max-width: 520px; margin: 34px auto 10px; background: #0d0d0d; border: 1.5px solid #FFD700; border-radius: 20px; padding: 30px 26px; text-align: center; box-shadow: 0 0 40px rgba(245,197,24,.12); }
+        .price { font-size: 3em; font-weight: 900; }
+        .price small { font-size: .35em; color: #aaa; font-weight: 400; letter-spacing: 1px; }
+        .price-line { color: #ddd; margin: 10px 0 22px; line-height: 1.6; }
+        .price-line b { color: #FFD700; }
+        .dl-note { font-size: .78em; color: #777; margin-top: 14px; line-height: 1.6; }
+        .free-note { font-size: .85em; color: #4ade80; margin-top: 14px; }
+
+        .section { max-width: 1050px; margin: 0 auto; padding: 56px 20px 10px; }
+        .section-title { text-align: center; font-size: 1.5em; letter-spacing: 3px; margin-bottom: 8px; }
+        .section-sub { text-align: center; color: #666; font-size: .78em; letter-spacing: 2px; margin-bottom: 30px; }
+        .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+        .step { background: #0d0d0d; border: 1px solid #1f1f1f; border-radius: 16px; padding: 24px 20px; }
+        .step-num { width: 34px; height: 34px; border-radius: 50%; background: #FFD700; color: #000; font-weight: 800; display: flex; align-items: center; justify-content: center; margin-bottom: 12px; }
+        .step h3 { font-size: .95em; letter-spacing: 1.5px; margin-bottom: 8px; }
+        .step p { color: #aaa; font-size: .88em; line-height: 1.65; }
+
+        .modules { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+        .mod { background: #0d0d0d; border: 1px solid #1f1f1f; border-radius: 14px; padding: 16px 8px; text-align: center; position: relative; }
+        .mod .ico { font-size: 1.6em; } .mod .nm { font-size: .8em; margin-top: 6px; color: #ddd; }
+        .mod .tag { position: absolute; top: 6px; right: 8px; font-size: .6em; letter-spacing: 1px; color: #4ade80; font-weight: 700; }
+
+        .shots { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+        .shot { background: #0d0d0d; border: 1px solid #1f1f1f; border-radius: 16px; padding: 12px; }
+        .shot img { width: 100%; height: auto; border-radius: 10px; display: block; }
+        .shot figcaption { color: #999; font-size: .82em; text-align: center; margin-top: 10px; line-height: 1.5; }
+
+        .rules { max-width: 720px; margin: 0 auto; list-style: none; }
+        .rules li { padding: 13px 0 13px 34px; border-bottom: 1px solid #171717; color: #ddd; line-height: 1.6; position: relative; }
+        .rules li::before { content: '\2713'; position: absolute; left: 4px; color: #4ade80; font-weight: 700; }
+        .faq { max-width: 760px; margin: 0 auto; }
+        .faq details { border-bottom: 1px solid #1a1a1a; padding: 14px 4px; }
+        .faq summary { cursor: pointer; font-weight: 600; color: #FFD700; }
+        .faq p { color: #aaa; font-size: .92em; line-height: 1.7; margin-top: 10px; }
+
+        .final { text-align: center; padding: 60px 20px 30px; }
+        .footer { text-align: center; padding: 36px 20px 50px; color: #555; font-size: .85em; border-top: 1px solid #111; margin-top: 40px; }
+        .footer a { color: #888; text-decoration: none; } .footer a:hover { color: #FFD700; }
+
+        @media (max-width: 800px) {
+            .nav { padding: 12px 16px; } h1 { font-size: 1.9em; }
+            .steps { grid-template-columns: 1fr; } .modules { grid-template-columns: repeat(3, 1fr); } .shots { grid-template-columns: 1fr; }
+        }
+    </style>
+</head>
+<body>
+
+<nav class="nav">
+    <a class="nav-brand" href="/laptopseal">LaptopSeal<span class="nav-sub">BY LIGHT IDEAS TECHNOLOGY</span></a>
+    <a class="btn small" href="/laptopseal/download" data-track-event="download_click" data-track-key="laptopseal">&#11015; Download</a>
+</nav>
+
+<header class="hero">
+    <div class="badge">LAPTOP DIAGNOSTIC TOOL FOR WINDOWS</div>
+    <h1>Know exactly what you are buying &mdash; or selling.</h1>
+    <p class="lead">LaptopSeal tests the battery, storage, memory, processor, screen, ports and more on any Windows laptop, then gives you a clear report with a &ldquo;Tested and Confirmed&rdquo; stamp you can show a buyer.</p>
+
+    <div class="price-card" id="plans">
+        <div class="price">&#8358;2,000 <small>/ MONTH</small></div>
+        <p class="price-line"><b>Download free, then activate inside the app.</b><br>One plan for everyone. Up to 50 laptops on your account.</p>
+        <a class="btn" href="/laptopseal/download" data-track-event="download_click" data-track-key="laptopseal">&#11015; Download LaptopSeal</a>
+        <div class="dl-note">Windows may show &ldquo;Unknown Publisher&rdquo; &mdash; that is normal. Click <strong>More info &rarr; Run anyway</strong>.</div>
+        <div class="free-note">&#9989; The Battery check is free to use at any time.</div>
+    </div>
+</header>
+
+<section class="section">
+    <div class="section-title">HOW IT WORKS</div>
+    <div class="section-sub">THREE STEPS</div>
+    <div class="steps">
+        <div class="step"><div class="step-num">1</div><h3>DOWNLOAD &amp; INSTALL</h3><p>Install LaptopSeal on your Windows laptop. It is free to download and share, and the Battery module works straight away.</p></div>
+        <div class="step"><div class="step-num">2</div><h3>CREATE YOUR ACCOUNT</h3><p>Open the app and choose &ldquo;Create account &amp; pay&rdquo;. Enter your name, email and phone, choose your own 5-digit code, and pay &#8358;2,000 by card or bank transfer. It unlocks the moment the payment is confirmed &mdash; no keys, no links, nothing to type in.</p></div>
+        <div class="step"><div class="step-num">3</div><h3>TEST &amp; CONFIRM</h3><p>Run all 15 modules and produce a full report. On your other laptops, sign in with your email or phone and your 5-digit code.</p></div>
+    </div>
+</section>
+
+<section class="section" id="modules">
+    <div class="section-title">ALL 15 MODULES</div>
+    <div class="section-sub">BATTERY IS FREE &mdash; THE REST UNLOCK WITH YOUR PLAN</div>
+    <div class="modules">
+        <div class="mod"><span class="tag">FREE</span><div class="ico">&#128267;</div><div class="nm">Battery</div></div>
+        <div class="mod"><div class="ico">&#9000;</div><div class="nm">Keyboard</div></div>
+        <div class="mod"><div class="ico">&#129504;</div><div class="nm">RAM</div></div>
+        <div class="mod"><div class="ico">&#128190;</div><div class="nm">SSD / HDD</div></div>
+        <div class="mod"><div class="ico">&#9889;</div><div class="nm">CPU</div></div>
+        <div class="mod"><div class="ico">&#127918;</div><div class="nm">GPU</div></div>
+        <div class="mod"><div class="ico">&#127777;</div><div class="nm">Temperature</div></div>
+        <div class="mod"><div class="ico">&#128268;</div><div class="nm">Ports</div></div>
+        <div class="mod"><div class="ico">&#128246;</div><div class="nm">Wi-Fi &amp; Bluetooth</div></div>
+        <div class="mod"><div class="ico">&#128421;</div><div class="nm">Screen</div></div>
+        <div class="mod"><div class="ico">&#128247;</div><div class="nm">Webcam &amp; Mic</div></div>
+        <div class="mod"><div class="ico">&#128266;</div><div class="nm">Speaker</div></div>
+        <div class="mod"><div class="ico">&#128433;</div><div class="nm">Touchpad</div></div>
+        <div class="mod"><div class="ico">&#8862;</div><div class="nm">Windows status</div></div>
+        <div class="mod"><div class="ico">&#128196;</div><div class="nm">Full report</div></div>
+    </div>
+</section>
+
+<section class="section">
+    <div class="section-title">SEE IT</div>
+    <div class="section-sub">THE REAL APP</div>
+    <div class="shots">
+        <figure class="shot"><img src="/static/images/laptopseal/plan-screen.png" alt="The LaptopSeal plan screen showing an active plan, days left, and the laptops on the account" loading="lazy" width="1280" height="820"><figcaption>Your plan, at a glance: days left, automatic renewal, and the laptops on your account.</figcaption></figure>
+        <figure class="shot"><img src="/static/images/laptopseal/app-store.png" alt="The Lite App Store inside LaptopSeal, with browsers, security tools and utilities" loading="lazy" width="1280" height="820"><figcaption>The built-in Lite App Store: install the essentials on a freshly tested laptop in a few clicks.</figcaption></figure>
+    </div>
+</section>
+
+<section class="section">
+    <div class="section-title">SIMPLE RULES</div>
+    <div class="section-sub">NO TIERS, NO SURPRISES</div>
+    <ul class="rules">
+        <li><b>&#8358;2,000 for 30 days</b> &mdash; the same price for everyone.</li>
+        <li><b>Up to 50 laptops</b> on one account.</li>
+        <li><b>Works without internet</b> once a laptop is activated. You only need internet to activate a new laptop and to renew.</li>
+        <li><b>Renew by card</b> (charged automatically every 30 days &mdash; you can turn this off any time) <b>or by bank transfer</b> (we remind you before it ends).</li>
+        <li><b>The Battery module stays free.</b></li>
+    </ul>
+</section>
+
+<section class="section">
+    <div class="section-title">QUESTIONS</div>
+    <div class="section-sub">THE SHORT ANSWERS</div>
+    <div class="faq">
+        <details><summary>How do I use it on another laptop?</summary><p>Install LaptopSeal there, open it, choose &ldquo;I already have an account&rdquo;, and enter the email or phone you signed up with and your 5-digit code. It unlocks for the rest of your current 30 days.</p></details>
+        <details><summary>What if I forget my 5-digit code?</summary><p>In the app choose &ldquo;Forgot my code&rdquo;. We email you a reset code that works for 15 minutes, and you choose a new one.</p></details>
+        <details><summary>Is there a limit on laptops?</summary><p>Yes: 50 per account. Each laptop you activate uses one of the 50 places for good &mdash; removing a laptop stops it working, but does not give its place back. If you need more, create another account.</p></details>
+        <details><summary>What happens when my 30 days end?</summary><p>The paid checks lock and the Battery module stays free. Pay again inside the app and everything unlocks. Your account and laptops are kept.</p></details>
+        <details><summary>Where are the full terms?</summary><p>See our <a href="/terms" style="color:#FFD700">Terms &amp; Conditions</a>. Questions? Message Victor on WhatsApp from the <a href="/links" style="color:#FFD700">Community</a> page.</p></details>
+    </div>
+</section>
+
+<section class="final">
+    <a class="btn" href="/laptopseal/download" data-track-event="download_click" data-track-key="laptopseal">&#11015; Download LaptopSeal &mdash; free</a>
+    <div class="dl-note">Windows 10 and 11. &#8358;2,000/month &mdash; activate inside the app.</div>
+</section>
+
+<footer class="footer">
+    <p>&copy; 2026 Light Ideas Technology &mdash; All Rights Reserved</p>
+    <p style="margin-top:8px;"><a href="/">Home</a> &nbsp;|&nbsp; <a href="/catalog">Laptops</a> &nbsp;|&nbsp; <a href="/links">Community</a> &nbsp;|&nbsp; <a href="/terms">Terms &amp; Conditions</a> &nbsp;|&nbsp; <a href="/laptopseal/userguide">User Guide</a></p>
+</footer>
+
+<script src="/static/js/site-activity.js" defer></script>
+</body>
+</html>

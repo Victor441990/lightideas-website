@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="csrf-token" content="{{ csrf_token() }}">
+<title>LaptopSeal 2.0 Dashboard — Light Ideas Technology</title>
+<style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body { background:#000; color:#FFD700; font-family:'Segoe UI',sans-serif; padding:24px; min-height:100vh; }
+    .top { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:18px; }
+    .top h1 { font-size:1.4em; letter-spacing:2px; }
+    .top .sub { font-size:0.75em; color:#666; margin-top:2px; letter-spacing:1px; }
+    .top-links a { color:#888; text-decoration:none; font-size:0.8em; margin-left:16px; }
+    .top-links a:hover { color:#FFD700; }
+    .pills { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:18px; }
+    .pill { border-radius:40px; padding:7px 16px; font-size:0.78em; font-weight:bold; letter-spacing:.5px; border:1px solid #333; background:#0d0d0d; color:#aaa; }
+    .pill.ok { border-color:#14532d; background:#0d2014; color:#4ade80; }
+    .pill.bad { border-color:#7f1d1d; background:#2a0b0b; color:#f87171; }
+    .pill.warn { border-color:#78350f; background:#1a1000; color:#fbbf24; }
+    .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:20px; }
+    .stat { background:#0d0d0d; border:1.5px solid #1a1a1a; border-radius:14px; padding:16px 10px; text-align:center; }
+    .stat .num { font-size:1.7em; font-weight:900; color:#FFD700; }
+    .stat .lbl { font-size:0.68em; color:#777; letter-spacing:1px; text-transform:uppercase; margin-top:6px; }
+    .stat.green .num { color:#4ade80; } .stat.red .num { color:#f87171; } .stat.amber .num { color:#fbbf24; }
+    .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:16px; }
+    .panel { background:#0d0d0d; border:1.5px solid #1a1a1a; border-radius:14px; padding:18px; margin-bottom:16px; overflow-x:auto; }
+    .grid .panel { margin-bottom:0; }
+    .panel-title { font-size:0.78em; color:#FFD700; letter-spacing:2px; text-transform:uppercase; font-weight:700; margin-bottom:12px; }
+    table { width:100%; border-collapse:collapse; font-size:0.8em; }
+    th { text-align:left; color:#666; font-size:0.72em; text-transform:uppercase; letter-spacing:1px; padding:9px 10px; border-bottom:1px solid #222; }
+    td { padding:10px; border-bottom:1px solid #161616; color:#ddd; vertical-align:top; }
+    tr.click { cursor:pointer; } tr.click:hover td { background:#111; }
+    .badge { display:inline-block; padding:3px 11px; border-radius:20px; font-size:0.72em; font-weight:bold; }
+    .b-ok { background:#14532d; color:#4ade80; } .b-bad { background:#450a0a; color:#f87171; } .b-warn { background:#78350f; color:#fbbf24; } .b-grey { background:#27272a; color:#a1a1aa; }
+    .muted { color:#777; font-size:0.9em; } .email { color:#FFD700; font-weight:600; }
+    .bar { height:10px; border-radius:5px; background:#FFD700; min-width:2px; }
+    .empty { text-align:center; color:#555; padding:26px; font-size:0.9em; }
+    input, select { background:#111; color:#FFD700; border:1px solid #333; border-radius:8px; padding:7px 10px; font-size:0.85em; }
+    button { background:#FFD700; color:#000; border:none; border-radius:40px; padding:8px 18px; font-weight:bold; font-size:0.78em; cursor:pointer; letter-spacing:1px; }
+    button.alt { background:transparent; color:#FFD700; border:1px solid #444; } button.danger { background:#b91c1c; color:#fff; }
+    .filters { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:12px; align-items:center; }
+    .detail { border:1.5px solid #FFD700; border-radius:14px; padding:18px; margin-bottom:16px; background:#0a0a0a; }
+    .detail h3 { font-size:1em; margin-bottom:4px; } .detail h4 { margin:16px 0 6px; font-size:.75em; letter-spacing:1.5px; color:#999; text-transform:uppercase; }
+    .form-row { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; align-items:center; }
+    .msg { font-size:0.8em; margin-top:8px; min-height:18px; }
+    @media (max-width:900px) { .grid { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<div class="top">
+    <div><h1>LAPTOPSEAL 2.0</h1><div class="sub">Accounts &middot; payments &middot; laptops &middot; renewals &middot; usage</div></div>
+    <div class="top-links"><button onclick="load()">&#8635; Refresh</button><a href="/victor-admin/laptopseal-v2/payments.csv">Download payments (CSV)</a><a href="/victor-admin/laptopseal">Old LaptopSeal dashboard</a><a href="/victor-admin/dashboard">Main dashboard</a></div>
+</div>
+<div class="pills" id="pills"></div>
+<div class="stats" id="stats"></div>
+
+<div id="detail"></div>
+
+<div class="grid">
+    <div class="panel"><div class="panel-title">Needs attention</div><div id="attention"></div></div>
+    <div class="panel"><div class="panel-title">Plans ending in the next 7 days</div><div id="expiring"></div></div>
+</div>
+<div class="grid">
+    <div class="panel"><div class="panel-title">Revenue by day (last 30 days, Lagos time)</div><div id="revenue"></div></div>
+    <div class="panel"><div class="panel-title">Checks run on customers' laptops (30 days)</div><div id="usage"></div></div>
+</div>
+<div class="panel"><div class="panel-title">Recent payments</div><div id="payments"></div></div>
+<div class="panel">
+    <div class="panel-title">All accounts</div>
+    <div class="filters"><input id="search" placeholder="Search name, email or phone" oninput="debounce()"><select id="plan" onchange="load()"><option value="">All plans</option><option value="running">Running</option><option value="ended">Ended</option><option value="pending">Not paid yet</option></select><span class="muted" id="shown"></span></div>
+    <div id="accounts"></div>
+</div>
+
+<script>
+const csrf = document.querySelector('meta[name="csrf-token"]').content;
+const $ = id => document.getElementById(id);
+let timer = null;
+function debounce() { clearTimeout(timer); timer = setTimeout(load, 350); }
+function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined && text !== null) e.textContent = text; if (cls) e.className = cls; return e; }
+function when(iso) { if (!iso) return '—'; const d = new Date(iso); return isNaN(d) ? '—' : d.toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }); }
+function day(iso) { if (!iso) return '—'; const d = new Date(iso); return isNaN(d) ? '—' : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }); }
+function naira(n) { return '₦' + Number(n || 0).toLocaleString(); }
+function badge(text, kind) { return el('span', text, 'badge b-' + kind); }
+function table(headers, rows, onclick) {
+    if (!rows.length) return el('div', 'Nothing here.', 'empty');
+    const t = el('table'); const h = el('tr'); headers.forEach(x => h.appendChild(el('th', x))); t.appendChild(h);
+    rows.forEach(r => { const tr = el('tr'); if (onclick && r._id) { tr.className = 'click'; tr.onclick = () => onclick(r._id); }
+        r.cells.forEach(c => { const td = el('td'); if (c instanceof Node) td.appendChild(c); else td.textContent = c === null || c === undefined ? '' : c; tr.appendChild(td); }); t.appendChild(tr); });
+    return t;
+}
+function put(id, node) { const box = $(id); box.innerHTML = ''; box.appendChild(node); }
+function planBadge(a) { return a.plan_state === 'running' ? badge('Running · ' + a.days_left + ' d', 'ok') : a.plan_state === 'ended' ? badge('Ended', 'bad') : badge('Not paid', 'grey'); }
+
+async function load() {
+    const q = new URLSearchParams({ search: $('search').value, plan: $('plan').value });
+    const r = await fetch('/victor-admin/laptopseal-v2/data?' + q);
+    if (r.status === 401) { location.href = '/victor-admin'; return; }
+    const d = await r.json();
+    const pills = $('pills'); pills.innerHTML = '';
+    const t = d.timer || {};
+    const tp = el('span', t.last_run ? (t.healthy ? 'Renewal timer: running (last ' + t.minutes_ago + ' min ago)' : 'Renewal timer: NOT RUNNING (last ran ' + (t.minutes_ago >= 120 ? Math.floor(t.minutes_ago / 60) + ' h' : t.minutes_ago + ' min') + ' ago)') : 'Renewal timer: has never run', 'pill ' + (t.healthy ? 'ok' : (t.last_run ? 'bad' : 'warn')));
+    pills.appendChild(tp);
+    pills.appendChild(el('span', d.charging_on ? 'Card charging: ON' : 'Card charging: OFF (nobody is charged)', 'pill ' + (d.charging_on ? 'ok' : 'warn')));
+    const s = d.stats; const st = $('stats'); st.innerHTML = '';
+    [['Accounts', s.accounts, ''], ['Plans running', s.plans_running, 'green'], ['Plans ended', s.plans_ended, s.plans_ended ? 'red' : ''], ['Ending in 7 days', s.expiring_soon, s.expiring_soon ? 'amber' : ''],
+     ['Renewals in trouble', s.renewal_attention, s.renewal_attention ? 'red' : ''], ['Flagged accounts', s.flagged, s.flagged ? 'amber' : ''],
+     ['Laptop places used', s.laptops_used, ''], ['Laptops active', s.laptops_active, ''], ['Checks run (7 days)', s.usage_events_7d, ''],
+     ['Revenue today', naira(s.revenue.today), 'green'], ['Revenue 7 days', naira(s.revenue.week), 'green'], ['Revenue 30 days', naira(s.revenue.month), 'green'], ['Revenue all time', naira(s.revenue.all), 'green']]
+        .forEach(([label, num, cls]) => { const box = el('div', null, 'stat ' + cls); box.appendChild(el('div', num, 'num')); box.appendChild(el('div', label, 'lbl')); st.appendChild(box); });
+
+    put('attention', table(['Customer', 'Problem'], d.attention.map(a => ({ _id: a.id, cells: [a.email, (() => { const w = el('div'); if (a.renewal) w.appendChild(badge('Card renewal ' + a.renewal.state + ' (' + a.renewal.tries + ' tries)', a.renewal.state === 'failed' ? 'bad' : 'warn')); if (a.renewal_failed && !a.renewal) w.appendChild(badge('Renewal failed', 'bad')); a.flags.forEach(f => { w.appendChild(document.createTextNode(' ')); w.appendChild(badge(f, 'warn')); }); return w; })()] })), openDetail));
+    put('expiring', table(['Customer', 'Ends', 'What happens'], d.expiring.map(a => ({ _id: a.id, cells: [a.email, day(a.plan_ends), a.auto_renew ? 'Card charged automatically' : 'Must pay by hand (reminders sent)'] })), openDetail));
+    const max = Math.max(1, ...d.revenue_by_day.map(x => x.naira));
+    const rev = el('table'); d.revenue_by_day.slice().reverse().forEach(x => { if (!x.payments && !x.naira) return; const tr = el('tr'); tr.appendChild(el('td', day(x.day))); const bar = el('td'); const b = el('div', null, 'bar'); b.style.width = Math.max(2, Math.round(160 * x.naira / max)) + 'px'; bar.appendChild(b); tr.appendChild(bar); tr.appendChild(el('td', naira(x.naira) + ' (' + x.payments + ')')); rev.appendChild(tr); });
+    put('revenue', rev.children.length ? rev : el('div', 'No payments in the last 30 days.', 'empty'));
+    put('usage', table(['Check', 'Times run'], d.usage_by_check.map(u => ({ cells: [u.check, u.events] }))));
+    put('payments', table(['When', 'Customer', 'Amount', 'How', 'Type', 'Period ends', 'Status'], d.recent_payments.map(p => ({ cells: [when(p.paid_at), p.email, naira(p.naira), p.channel, p.source, day(p.period_end), badge(p.status, p.status === 'paid' ? 'ok' : 'bad')] }))));
+    $('shown').textContent = d.shown + ' of ' + d.stats.accounts + ' shown';
+    put('accounts', table(['Customer', 'Phone', 'Plan', 'Auto-renew', 'Laptop places', 'Payments', 'Last payment', 'Flags'], d.accounts.map(a => ({ _id: a.id, cells: [(() => { const w = el('div'); w.appendChild(el('div', a.email, 'email')); w.appendChild(el('div', a.name, 'muted')); return w; })(), a.phone, planBadge(a), a.auto_renew ? 'On · card ' + (a.card_last4 || '') : 'Off', a.laptops_used + ' / 50', a.payments, day(a.last_payment), a.flags.join(', ')] })), openDetail));
+}
+
+async function openDetail(id) {
+    const r = await fetch('/victor-admin/laptopseal-v2/account/' + encodeURIComponent(id)); if (!r.ok) return; const d = await r.json();
+    const a = d.account; const box = el('div', null, 'detail'); const root = $('detail'); root.innerHTML = '';
+    box.appendChild(el('h3', a.name + ' — ' + a.email)); box.appendChild(el('div', a.phone + ' · created ' + day(a.created) + ' · plan ends ' + day(a.plan_ends) + ' · ' + (a.auto_renew ? 'auto-renew on (card ' + a.card_last4 + ')' : 'auto-renew off') + ' · ' + a.laptops_used + ' of 50 laptop places used', 'muted'));
+    const close = el('button', 'Close', 'alt'); close.onclick = () => root.innerHTML = ''; close.style.marginTop = '8px'; box.appendChild(close);
+    box.appendChild(el('h4', 'Payments'));
+    box.appendChild(table(['When', 'Reference', 'Amount', 'How', 'Type', 'Status', ''], d.payments.map(p => ({ cells: [when(p.paid_at), p.reference, naira(p.naira), p.channel, p.source, p.status === 'paid' ? badge('paid', 'ok') : badge('reversed' + (p.reversal_reason ? ': ' + p.reversal_reason : ''), 'bad'),
+        (() => { if (p.status !== 'paid') return ''; const b = el('button', 'Reverse…', 'alt'); b.onclick = () => reverseForm(box, p.reference, a.id); return b; })()] }))));
+    box.appendChild(el('h4', 'Laptops (' + d.laptops.length + ' ever used)'));
+    box.appendChild(table(['Laptop', 'First seen', 'Last seen', 'Checks run', 'Last check', 'Version', 'State'], d.laptops.map(l => ({ cells: [l.label, day(l.first_seen), day(l.last_seen), l.usage_events, l.last_check ? l.last_check + ' (' + day(l.last_used) + ')' : '—', l.app_version || '', l.removed ? badge('removed', 'grey') : (l.weak ? badge('weak ID', 'warn') : badge('active', 'ok'))] }))));
+    if (d.renewals.length) { box.appendChild(el('h4', 'Renewal attempts')); box.appendChild(table(['Period that ended', 'State', 'Tries'], d.renewals.map(x => ({ cells: [when(x.cycle_end), x.state, x.attempts.join(' | ')] })))); }
+    box.appendChild(el('h4', 'Activity log'));
+    box.appendChild(table(['When', 'Event', 'Detail'], d.audit.map(x => ({ cells: [when(x.at), x.event, x.detail] }))));
+    box.appendChild(el('h4', 'Support'));
+    const lockBtn = el('button', 'Clear wrong-code lock…', 'alt'); lockBtn.onclick = () => lockForm(box, a.id); box.appendChild(lockBtn);
+    root.appendChild(box); root.scrollIntoView({ behavior: 'smooth' });
+}
+function actionForm(box, title, fields, send) {
+    const old = box.querySelector('.action'); if (old) old.remove();
+    const f = el('div', null, 'detail action'); f.appendChild(el('h4', title)); const inputs = {};
+    fields.forEach(x => { const i = el('input'); i.placeholder = x.label; i.type = x.type || 'text'; i.style.minWidth = '240px'; inputs[x.key] = i; const row = el('div', null, 'form-row'); row.appendChild(i); f.appendChild(row); });
+    const msg = el('div', '', 'msg'); const go = el('button', 'Confirm', 'danger'); const row = el('div', null, 'form-row'); row.appendChild(go); const no = el('button', 'Cancel', 'alt'); no.onclick = () => f.remove(); row.appendChild(no); f.appendChild(row); f.appendChild(msg);
+    go.onclick = async () => { msg.style.color = '#888'; msg.textContent = 'Working…'; const payload = {}; Object.keys(inputs).forEach(k => payload[k] = inputs[k].value);
+        const r = await fetch(send.url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(Object.assign(payload, send.extra)) }); const j = await r.json().catch(() => ({}));
+        if (j.success) { msg.style.color = '#4ade80'; msg.textContent = 'Done.'; load(); setTimeout(() => openDetail(send.extra.account_id || send.account), 600); } else { msg.style.color = '#f87171'; msg.textContent = j.error || ('Failed (' + r.status + ')'); } };
+    box.appendChild(f);
+}
+function reverseForm(box, reference, accountId) { actionForm(box, 'Reverse payment ' + reference + '? Their plan end date is worked out again without it. Do this AFTER refunding in Paystack.', [{ key: 'reason', label: 'Why (a few words)' }, { key: 'password', label: 'Your administrator password', type: 'password' }], { url: '/victor-admin/laptopseal-v2/reverse-payment', extra: { reference: reference }, account: accountId }); }
+function lockForm(box, accountId) { actionForm(box, 'Clear this customer’s wrong-code lock?', [{ key: 'password', label: 'Your administrator password', type: 'password' }], { url: '/victor-admin/laptopseal-v2/clear-lock', extra: { account_id: accountId }, account: accountId }); }
+load(); setInterval(load, 60000);
+</script>
+</body>
+</html>

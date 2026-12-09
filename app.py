@@ -50,6 +50,7 @@ ADMIN_WRITE_ENDPOINTS = {
     'laptopcare_mark_used', 'admin_logout', 'biztrack_export',
     'revoke_laptopseal_license', 'owner_master_key_admin',
     'revoke_owner_master_key', 'vendor_unbind_device', 'vendor_regenerate_access',
+    'v2_admin_reverse_payment', 'v2_admin_clear_lock',
 }
 
 
@@ -1485,8 +1486,28 @@ def _vendor_checkout_enabled():
             and _vendor_payment_configuration_error() is None)
 
 
+def _licensing_mode_v2():
+    """True once LaptopSeal 2.0 (flat plan, activated inside the app) is switched on."""
+    return os.environ.get('LAPTOPSEAL_LICENSING_MODE', 'legacy') == 'v2'
+
+
+@app.before_request
+def close_legacy_sales():
+    """When 2.0 is on sale the old package purchase stops. Payments already in progress can still finish: the
+    verify and webhook routes are left alone."""
+    if not _licensing_mode_v2():
+        return None
+    if request.method == 'POST' and request.path in ('/laptopseal/vendor/initialize_payment', '/laptopseal/initialize_payment'):
+        return jsonify({'success': False, 'error': 'LaptopSeal is now activated inside the app. Download it and create your account there.'}), 410
+    if request.method == 'GET' and request.path == '/laptopseal/vendor/purchase':
+        return redirect('/laptopseal')
+    return None
+
+
 @app.route('/laptopseal')
 def laptopseal():
+    if _licensing_mode_v2():
+        return render_template('laptopseal_v2.html')
     cards = _pricing_cards()
     cheapest = cards[0]['price']
     return render_template(
@@ -2530,6 +2551,22 @@ register_vendor_api(app, get_db, send_brevo_email)
 # LaptopSeal 2.0 licensing (flat plan). Every route answers 404 until LAPTOPSEAL_LICENSING_MODE is set to "v2".
 from laptopseal_v2_api import register_v2_api
 laptopseal_v2_webhook = register_v2_api(app, get_db, send_brevo_email)
+
+
+def _v2_admin_reauth(password):
+    """The administrator password typed AGAIN for a sensitive 2.0 action. Wrong tries count against the same lockout as sign-in."""
+    address = client_address()
+    if login_rate_limiter.is_locked(address):
+        return False
+    if ADMIN_PASSWORD_HASH and check_password_hash(ADMIN_PASSWORD_HASH, password or ''):
+        login_rate_limiter.clear(address)
+        return True
+    login_rate_limiter.register_failure(address)
+    return False
+
+
+from laptopseal_v2_admin import register_v2_admin
+register_v2_admin(app, get_db, _v2_admin_reauth, charging_on=lambda: os.environ.get('LAPTOPSEAL_V2_CHARGING') == '1')
 
 @app.route('/laptopseal/vendor')
 def laptopseal_vendor_portal():
