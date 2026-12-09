@@ -1862,6 +1862,10 @@ def laptopseal_paystack_webhook():
     event_key = str(payload.get('id') or (event or '') + ':' + reference)
     if event != 'charge.success' or not safe_reference(reference):
         return jsonify({'success': True, 'ignored': True})
+    # LaptopSeal 2.0 payments (flat plan) are handled by their own code; everything else below is unchanged.
+    if (transaction.get('metadata') or {}).get('product') == 'laptopseal_v2':
+        v2_body, v2_status = laptopseal_v2_webhook(transaction)
+        return jsonify(v2_body), v2_status
     intent = get_ls_payment_intents_col().find_one({'reference': reference})
     if intent and intent.get('product_id') == VENDOR_PRODUCT_ID:
         error = _vendor_payment_configuration_error()
@@ -2518,6 +2522,10 @@ def laptopseal_version():
 
 from laptopseal_vendor_api import register_vendor_api
 register_vendor_api(app, get_db, send_brevo_email)
+
+# LaptopSeal 2.0 licensing (flat plan). Every route answers 404 until LAPTOPSEAL_LICENSING_MODE is set to "v2".
+from laptopseal_v2_api import register_v2_api
+laptopseal_v2_webhook = register_v2_api(app, get_db, send_brevo_email)
 
 @app.route('/laptopseal/vendor')
 def laptopseal_vendor_portal():

@@ -1,0 +1,274 @@
+"""LaptopSeal 2.0 web API (/api/v2/...). Additive: new routes only, switched on by LAPTOPSEAL_LICENSING_MODE=v2.
+
+The old licensing routes are not touched. While the mode is anything other than "v2" every route here answers 404.
+"""
+import datetime as dt
+import html
+import json
+import os
+import urllib.error
+import urllib.request
+
+from flask import Blueprint, jsonify, request
+
+import laptopseal_v2 as v2
+
+PREFIX = '/api/v2'
+HOUR = dt.timedelta(hours=1)
+
+
+class PaystackClient:
+    """The two Paystack calls we need. The secret key comes only from the environment."""
+
+    def _call(self, method, path, payload=None):
+        secret = os.environ.get('PAYSTACK_SECRET_KEY', '')
+        if not secret:
+            raise RuntimeError('Paystack is not configured.')
+        request_ = urllib.request.Request(
+            'https://api.paystack.co' + path, method=method,
+            data=json.dumps(payload).encode('utf-8') if payload is not None else None,
+            headers={'Authorization': 'Bearer ' + secret, 'Content-Type': 'application/json', 'User-Agent': 'laptopseal-v2/1'})
+        with urllib.request.urlopen(request_, timeout=20) as response:
+            body = json.loads(response.read().decode('utf-8'))
+        if not body.get('status'):
+            raise RuntimeError('Paystack refused the request.')
+        return body['data']
+
+    def initialize(self, email, amount, reference, channels, metadata):
+        return self._call('POST', '/transaction/initialize', {
+            'email': email, 'amount': amount, 'currency': 'NGN', 'reference': reference,
+            'channels': channels, 'metadata': metadata})
+
+    def verify(self, reference):
+        return self._call('GET', '/transaction/verify/' + reference)
+
+
+def _licensing_on():
+    return os.environ.get('LAPTOPSEAL_LICENSING_MODE', 'legacy') == 'v2'
+
+
+def _lagos(moment):
+    return (moment + dt.timedelta(hours=1)).strftime('%d %b %Y, %I:%M %p') + ' (Lagos time)'
+
+
+def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loader=None, now_fn=None):
+    """Registers the routes once. Returns a function the Paystack webhook can call for v2 payments."""
+    from laptopseal_vendor_api import _signing_key
+    paystack = paystack or PaystackClient()
+    load_key = signing_key_loader or _signing_key
+    clock = now_fn or v2.utcnow
+    blueprint = Blueprint('laptopseal_v2', __name__, url_prefix=PREFIX)
+    state = {'indexed': None}
+
+    def db():
+        database = get_db()
+        if state['indexed'] != database.name:
+            v2.ensure_indexes(database)
+            state['indexed'] = database.name
+        return database
+
+    @blueprint.before_request
+    def _guard():
+        if not _licensing_on():
+            return jsonify({'success': False, 'error': 'Not found.'}), 404
+
+    @blueprint.errorhandler(v2.V2Error)
+    def _problem(error):
+        body = {'success': False, 'error': error.message}
+        if error.code:
+            body['code'] = error.code
+        body.update(error.extra)
+        return jsonify(body), error.status
+
+    def body():
+        data = request.get_json(silent=True)
+        return data if isinstance(data, dict) else {}
+
+    def limit(scope, count):
+        if not v2.rate_ok(db(), scope, request.remote_addr or 'unknown', count, HOUR, clock()):
+            raise v2.V2Error('Too many requests from this connection. Please try again later.', 429, 'rate_limited')
+
+    def summary(account):
+        return {'name': account['name'], 'access_until': v2.iso(account.get('access_until')),
+                'licence_valid_until': v2.iso(v2.licence_end(account)), 'auto_renew': bool(account.get('auto_renew')),
+                'card_last4': (account.get('card') or {}).get('last4'), 'max_laptops': v2.MAX_LAPTOPS}
+
+    def notify_new_laptop(account, laptop, now):
+        label = html.escape(laptop.get('label') or 'a laptop')
+        text = ('A new laptop was activated on your LaptopSeal account.\n\nLaptop: %s\nTime: %s\nLaptops on the account: %d of %d\n\n'
+                'If this was not you, open My Account in LaptopSeal and remove the laptop, then change your 5-digit code.'
+                % (laptop.get('label') or 'a laptop', _lagos(now), account.get('laptop_count', 0) + 1, v2.MAX_LAPTOPS))
+        send_email(account['email'], 'New laptop activated on your LaptopSeal account',
+                   '<p>' + html.escape(text).replace('\n', '<br>') + '</p>', text)
+
+    def licence_payload(account, laptop, licence):
+        return {'success': True, 'licence': licence, 'account': summary(account), 'laptop_id': laptop['_id']}
+
+    # ---------------------------------------------------------------- sign-up and payment
+    def start_payment(account, channel, now):
+        reference, poll_secret = v2.new_intent(db(), account, channel, now)
+        try:
+            data = paystack.initialize(account['email'], v2.PRICE_KOBO, reference,
+                                       ['card'] if channel == 'card' else ['bank_transfer', 'bank', 'ussd'],
+                                       {'product': 'laptopseal_v2', 'account_id': account['_id']})
+        except Exception:
+            raise v2.V2Error('Payments are unavailable right now. Please try again in a few minutes.', 503)
+        return {'success': True, 'reference': reference, 'poll_secret': poll_secret,
+                'authorization_url': data['authorization_url'],
+                'auto_renew_note': 'Your card will be charged again every 30 days until you turn this off in My Account.'
+                if channel == 'card' else 'Bank transfer does not renew by itself. We will remind you before it ends.'}
+
+    @blueprint.route('/signup/start', methods=['POST'])
+    def signup_start():
+        limit('signup', 10)
+        data, now = body(), clock()
+        account = v2.create_pending_account(db(), data.get('name'), data.get('email'), data.get('phone'), data.get('pin'), now)
+        return jsonify(start_payment(account, data.get('channel'), now))
+
+    @blueprint.route('/pay/renew', methods=['POST'])
+    def pay_renew():
+        limit('renew', 20)
+        data, now = body(), clock()
+        account = v2.verify_account_pin(db(), data.get('identifier'), data.get('pin'), now)
+        return jsonify(start_payment(account, data.get('channel'), now))
+
+    def confirm_intent(intent, now):
+        """Asks Paystack directly. Never trusts what the app or a webhook body claims."""
+        try:
+            tx = paystack.verify(intent['reference'])
+        except Exception:
+            return 'pending'
+        status = tx.get('status')
+        if status == 'success':
+            v2.fulfil_intent(db(), intent, tx, now)
+            return 'paid'
+        # Paystack calls a payment that is still sitting at checkout "abandoned", so that means keep waiting.
+        return 'failed' if status in ('failed', 'reversed') else 'pending'
+
+    @blueprint.route('/payment/status', methods=['POST'])
+    def payment_status():
+        limit('status', 240)
+        data, now = body(), clock()
+        intent = v2.intent_for_poll(db(), data.get('reference'), data.get('poll_secret'))
+        outcome = 'paid' if intent['state'] == 'paid' else confirm_intent(intent, now)
+        if outcome != 'paid':
+            return jsonify({'success': True, 'state': outcome})
+        account = db().lv2_accounts.find_one({'_id': intent['account_id']})
+        laptop, _new = v2.activate_laptop(db(), account, data.get('components'), now, data.get('label'),
+                                          data.get('app_version'), notify_new_laptop)
+        account = db().lv2_accounts.find_one({'_id': account['_id']})
+        answer = licence_payload(account, laptop, v2.issue_licence(account, laptop, load_key(), now))
+        answer['state'] = 'paid'
+        return jsonify(answer)
+
+    def webhook_outcome(transaction):
+        """Called by the existing Paystack webhook for payments tagged laptopseal_v2."""
+        if not _licensing_on():
+            return {'success': True, 'ignored': True}, 200
+        reference = str(transaction.get('reference') or '')
+        intent = db().lv2_intents.find_one({'reference': reference})
+        if not intent:
+            return {'success': False, 'error': 'Unknown payment.'}, 404
+        if intent['state'] == 'paid':
+            return {'success': True, 'duplicate': True}, 200
+        try:
+            confirm_intent(intent, clock())
+        except v2.V2Error:
+            return {'success': False, 'error': 'Payment does not match.'}, 400
+        return {'success': True}, 200
+
+    # ---------------------------------------------------------------- sign in and licence
+    @blueprint.route('/signin', methods=['POST'])
+    def signin():
+        limit('signin', 60)
+        data, now = body(), clock()
+        account, laptop, licence = v2.sign_in(db(), data.get('identifier'), data.get('pin'), data.get('components'), load_key(),
+                                              now, notify_new_laptop, data.get('app_version'), data.get('label'))
+        return jsonify(licence_payload(db().lv2_accounts.find_one({'_id': account['_id']}), laptop, licence))
+
+    @blueprint.route('/licence/refresh', methods=['POST'])
+    def licence_refresh():
+        limit('refresh', 120)
+        data = body()
+        account, laptop, licence = v2.refresh_licence(db(), data.get('licence'), data.get('components'), load_key(), clock(),
+                                                      data.get('app_version'))
+        return jsonify(licence_payload(account, laptop, licence))
+
+    # ---------------------------------------------------------------- my account
+    def session_from_licence(data):
+        return v2.licence_session(db(), data.get('licence'), load_key().public_key(), clock(), ignore_expiry=True)
+
+    @blueprint.route('/account', methods=['POST'])
+    def account_view():
+        limit('account', 120)
+        account, laptop = session_from_licence(body())
+        laptops = [{'id': d['_id'], 'label': d.get('label') or 'Laptop', 'first_seen': v2.iso(d['first_seen']),
+                    'last_seen': v2.iso(d['last_seen']), 'this_laptop': d['_id'] == laptop['_id']}
+                   for d in v2.list_laptops(db(), account['_id'])]
+        result = summary(account)
+        result.update({'success': True, 'email': account['email'], 'laptops': laptops})
+        return jsonify(result)
+
+    def pin_checked_session(data):
+        account, laptop = session_from_licence(data)
+        v2.verify_account_pin(db(), account['email'], data.get('pin'), clock())
+        return account, laptop
+
+    @blueprint.route('/account/laptops/remove', methods=['POST'])
+    def laptop_remove():
+        limit('manage', 60)
+        data = body()
+        account, _laptop = pin_checked_session(data)
+        v2.remove_laptop(db(), account['_id'], str(data.get('laptop_id') or ''), clock())
+        return jsonify({'success': True})
+
+    @blueprint.route('/account/pin/change', methods=['POST'])
+    def pin_change():
+        limit('manage', 60)
+        data = body()
+        account, _laptop = pin_checked_session(data)
+        v2.change_pin(db(), account, data.get('new_pin'), clock())
+        return jsonify({'success': True})
+
+    @blueprint.route('/account/autorenew', methods=['POST'])
+    def autorenew():
+        limit('manage', 60)
+        data = body()
+        account, _laptop = pin_checked_session(data)
+        enabled = bool(data.get('enabled'))
+        if enabled and not (account.get('card') or {}).get('reusable'):
+            raise v2.V2Error('There is no saved card. Pay once by card to turn automatic renewal on.', 409, 'no_card')
+        db().lv2_accounts.update_one({'_id': account['_id']}, {'$set': {'auto_renew': enabled}})
+        return jsonify({'success': True, 'auto_renew': enabled})
+
+    # ---------------------------------------------------------------- forgotten code
+    def send_reset_code(account, code):
+        text = 'Your LaptopSeal reset code is %s. It works for 15 minutes. If you did not ask for it, ignore this email.' % code
+        send_email(account['email'], 'Your LaptopSeal reset code', '<p>' + html.escape(text) + '</p>', text)
+
+    @blueprint.route('/pin/reset/start', methods=['POST'])
+    def reset_start():
+        limit('reset', 10)
+        try:
+            v2.start_pin_reset(db(), body().get('identifier'), clock(), send_reset_code)
+        except Exception:
+            pass                                # looks the same whatever happened
+        return jsonify({'success': True, 'message': 'If that account exists, we have emailed a reset code.'})
+
+    @blueprint.route('/pin/reset/confirm', methods=['POST'])
+    def reset_confirm():
+        limit('reset', 20)
+        data = body()
+        v2.confirm_pin_reset(db(), data.get('identifier'), data.get('code'), data.get('new_pin'), clock())
+        return jsonify({'success': True})
+
+    # ---------------------------------------------------------------- usage
+    @blueprint.route('/usage/upload', methods=['POST'])
+    def usage_upload():
+        limit('usage', 240)
+        data = body()
+        _account, laptop = session_from_licence(data)
+        return jsonify({'success': True, 'stored': v2.accept_usage(db(), laptop, data.get('events'), clock())})
+
+    app.register_blueprint(blueprint)
+    return webhook_outcome

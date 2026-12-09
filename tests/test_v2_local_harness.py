@@ -1,0 +1,104 @@
+"""The Phase 1 test page: loads, drives the real v2 API, supports pretend time, and refuses live keys."""
+import datetime as dt
+import os
+import re
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tools'))
+import v2_local_harness as harness  # noqa: E402
+import laptopseal_v2 as v2  # noqa: E402
+from tests.test_laptopseal_v2_api import FakePaystack  # noqa: E402
+
+v2.PIN_ITERATIONS = 1000
+
+
+class HarnessTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {'LAPTOPSEAL_LICENSING_MODE': 'v2'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.paystack = FakePaystack()
+        self.app = harness.build_app(self.paystack, {'days': 0.0})
+        self.client = self.app.test_client()
+
+    def post(self, path, payload):
+        response = self.client.post(path, json=payload)
+        return response.status_code, response.get_json()
+
+    def pay(self, reference, channel='card'):
+        now = dt.datetime.utcnow()
+        self.paystack.succeed(reference, channel=channel, reusable=channel == 'card', paid_at=now)
+
+    def test_page_loads_and_lists_the_pretend_laptops(self):
+        page = self.client.get('/').get_data(as_text=True)
+        self.assertIn('LaptopSeal 2.0', page)
+        for name in harness.LAPTOPS:
+            self.assertIn('value="%s"' % name, page)
+
+    def test_the_pages_script_is_valid_javascript(self):
+        page = self.client.get('/').get_data(as_text=True)
+        script = re.search(r'<script>(.*)</script>', page, re.S).group(1)
+        path = os.path.join(os.environ.get('TEMP', '.'), 'v2_harness_script_check.js')
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write(script)
+        try:
+            result = subprocess.run(['node', '--check', path], capture_output=True, text=True)
+        except FileNotFoundError:
+            self.skipTest('node is not installed')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_signup_pay_signin_account_and_time_travel_through_the_page(self):
+        laptop_a = self.client.get('/harness/laptop/A').get_json()
+        _s, started = self.post('/api/v2/signup/start', {'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
+                                                         'pin': '48213', 'channel': 'card'})
+        self.pay(started['reference'])
+        _s, done = self.post('/api/v2/payment/status', {'reference': started['reference'], 'poll_secret': started['poll_secret'],
+                                                        'components': laptop_a, 'label': 'Laptop A'})
+        self.assertEqual(done['state'], 'paid')
+        state = self.client.get('/harness/state').get_json()
+        self.assertEqual(state['accounts'][0]['status'], 'active')
+        self.assertEqual(len(state['payments']), 1)
+        self.assertTrue(any('New laptop' in m['subject'] for m in state['mail']))
+        works = self.post('/harness/check-licence', {'licence': done['licence'], 'laptop_id': done['laptop_id']})[1]
+        self.assertTrue(works['works'])
+        # pretend 31 days pass: card accounts still have the 24 hour margin until day 31, so use 32 days
+        self.post('/harness/time', {'days': 32})
+        self.assertFalse(self.post('/harness/check-licence', {'licence': done['licence'], 'laptop_id': done['laptop_id']})[1]['works'])
+        status, answer = self.post('/api/v2/signin', {'identifier': 't@example.com', 'pin': '48213', 'components': laptop_a})
+        self.assertEqual((status, answer['code']), (402, 'expired'))
+        # renewing while time-travelled starts the new 30 days at the pretend "now", not at the real time
+        _s, renew = self.post('/api/v2/pay/renew', {'identifier': 't@example.com', 'pin': '48213', 'channel': 'transfer'})
+        self.pay(renew['reference'], 'transfer')
+        _s, fresh = self.post('/api/v2/payment/status', {'reference': renew['reference'], 'poll_secret': renew['poll_secret'], 'components': laptop_a})
+        self.assertEqual(fresh['state'], 'paid')
+        self.assertTrue(self.post('/harness/check-licence', {'licence': fresh['licence'], 'laptop_id': fresh['laptop_id']})[1]['works'])
+        ahead = self.client.get('/harness/state').get_json()
+        self.assertEqual(ahead['days_ahead'], 32)
+        self.assertEqual(len(ahead['payments']), 2)
+
+    def test_swapped_ssd_is_the_same_laptop_and_a_cheap_laptop_with_junk_serials_still_works(self):
+        a = self.client.get('/harness/laptop/A').get_json()
+        swapped = self.client.get('/harness/laptop/A-newssd').get_json()
+        cheap = self.client.get('/harness/laptop/cheap').get_json()
+        _s, started = self.post('/api/v2/signup/start', {'name': 'Test', 'email': 't@example.com', 'phone': '08031234567', 'pin': '48213', 'channel': 'card'})
+        self.pay(started['reference'])
+        first = self.post('/api/v2/payment/status', {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': a})[1]
+        again = self.post('/api/v2/signin', {'identifier': 't@example.com', 'pin': '48213', 'components': swapped})[1]
+        self.assertEqual(first['laptop_id'], again['laptop_id'])
+        junk = self.post('/api/v2/signin', {'identifier': 't@example.com', 'pin': '48213', 'components': cheap})[1]
+        self.assertTrue(junk['success'])
+        self.assertNotEqual(junk['laptop_id'], first['laptop_id'])
+
+    def test_live_keys_are_refused_before_anything_starts(self):
+        for bad in ('sk_live_' + 'x' * 20, 'hello'):
+            with mock.patch('getpass.getpass', return_value=bad), mock.patch('builtins.print'):
+                with self.assertRaises(SystemExit):
+                    harness.main()
+        self.assertNotIn('sk_test_', os.environ.get('PAYSTACK_SECRET_KEY', 'x') or 'x')
+
+
+if __name__ == '__main__':
+    unittest.main()

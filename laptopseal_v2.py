@@ -1,0 +1,597 @@
+"""LaptopSeal 2.0 licensing core (flat plan, N2,000 per 30 days, up to 50 laptops per account).
+
+Design: LICENSING_V2_PLAN.md and LICENSING_V2_PHASE0_DESIGN.md. Everything here is new and uses its own
+`lv2_` collections. Nothing in the old licensing system is read or changed. Functions take the database
+and the current time as arguments so they can be tested without Paystack, email or a clock.
+"""
+import base64
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+
+from cryptography.fernet import Fernet, InvalidToken
+from pymongo.errors import DuplicateKeyError
+
+PRICE_KOBO = 200000
+PERIOD = dt.timedelta(days=30)
+CARD_RETRY_MARGIN = dt.timedelta(hours=24)
+MAX_LAPTOPS = 50
+FLAG_NEW_LAPTOPS_7D = 10
+FLAG_TOTAL_LAPTOPS = 40
+PURPOSE = 'lv2-licence'
+PIN_ITERATIONS_DEFAULT = 200_000
+PIN_ITERATIONS = PIN_ITERATIONS_DEFAULT      # tests may lower this; the default is what ships
+COMPONENT_NAMES = ('system_uuid', 'board_serial', 'disk_serial', 'cpu_id')
+MIN_COMPONENT_MATCHES = 2
+USAGE_BATCH_LIMIT = 200
+
+_EMAIL = re.compile(r'^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$')
+_WEAK_PINS = {'00000', '11111', '22222', '33333', '44444', '55555', '66666', '77777', '88888', '99999',
+              '12345', '54321', '01234', '43210', '67890', '09876', '12321', '10101', '13579', '24680',
+              '11223', '12121', '00001', '00123', '98765', '12312', '11122', '20202', '99998', '10000'}
+_JUNK_FRAGMENTS = ('o.e.m', 'default string', 'to be filled', 'not specified', 'not applicable', 'unknown',
+                   'system serial', 'base board', 'serial number', 'none', 'n/a', 'null', 'invalid')
+
+
+class V2Error(Exception):
+    def __init__(self, message, status=400, code=None, extra=None):
+        super().__init__(message)
+        self.message, self.status, self.code, self.extra = message, status, code, extra or {}
+
+
+def utcnow():
+    return dt.datetime.utcnow()
+
+
+def iso(value):
+    return value.replace(microsecond=0).isoformat() + 'Z' if value else None
+
+
+# ------------------------------------------------------------------ setup
+def ensure_indexes(db):
+    db.lv2_accounts.create_index('email', unique=True, sparse=True, name='lv2_email')
+    db.lv2_accounts.create_index('phone', unique=True, sparse=True, name='lv2_phone')
+    db.lv2_payments.create_index('reference', unique=True, name='lv2_payment_reference')
+    db.lv2_intents.create_index('reference', unique=True, name='lv2_intent_reference')
+    db.lv2_intents.create_index('created_at', expireAfterSeconds=7 * 86400, name='lv2_intent_expiry')
+    db.lv2_laptops.create_index([('account_id', 1), ('removed_at', 1)], name='lv2_laptops_by_account')
+    db.lv2_usage.create_index([('laptop_id', 1), ('event_id', 1)], unique=True, name='lv2_usage_unique')
+    db.lv2_attempts.create_index('expires_at', expireAfterSeconds=0, name='lv2_attempts_expiry')
+    db.lv2_resets.create_index('expires_at', expireAfterSeconds=0, name='lv2_resets_expiry')
+    db.lv2_rate.create_index('expires_at', expireAfterSeconds=0, name='lv2_rate_expiry')
+
+
+def _secret(name, fallback=None):
+    value = os.environ.get(name) or (os.environ.get(fallback) if fallback else '')
+    if not value:
+        raise V2Error('Licensing is not configured.', 503)
+    return value
+
+
+def _pepper():
+    return _secret('LAPTOPSEAL_V2_PEPPER', 'LAPTOPSEAL_LICENSE_PEPPER')
+
+
+def _digest(*parts):
+    return hashlib.sha256(('|'.join(str(p) for p in (_pepper(),) + parts)).encode('utf-8')).hexdigest()
+
+
+# ------------------------------------------------------------------ people details
+def normalise_email(value):
+    text = str(value or '').strip().lower()
+    return text if len(text) <= 254 and _EMAIL.fullmatch(text) else None
+
+
+def normalise_phone(value):
+    """Nigerian numbers: 08012345678, 2348012345678 and +2348012345678 all become 2348012345678."""
+    digits = re.sub(r'[\s\-().+]', '', str(value or ''))
+    if not digits.isdigit():
+        return None
+    if digits.startswith('234') and len(digits) == 13:
+        return digits
+    if digits.startswith('0') and len(digits) == 11:
+        return '234' + digits[1:]
+    if len(digits) == 10 and digits[0] in '789':
+        return '234' + digits
+    return None
+
+
+def clean_name(value):
+    name = ' '.join(str(value or '').split())
+    return name if 2 <= len(name) <= 80 else None
+
+
+def pin_problem(pin):
+    """None when the code is acceptable, otherwise the sentence to show the customer."""
+    text = str(pin or '')
+    if not re.fullmatch(r'\d{5}', text):
+        return 'The code must be exactly 5 digits.'
+    if text in _WEAK_PINS or len(set(text)) == 1:
+        return 'That code is too easy to guess. Please choose another.'
+    return None
+
+
+def hash_pin(pin, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    raw = hashlib.pbkdf2_hmac('sha256', (_pepper() + str(pin)).encode('utf-8'), salt, PIN_ITERATIONS)
+    return 'pbkdf2$%d$%s$%s' % (PIN_ITERATIONS, salt.hex(), raw.hex())
+
+
+def check_pin(stored, pin):
+    try:
+        _scheme, iterations, salt, expected = stored.split('$')
+        raw = hashlib.pbkdf2_hmac('sha256', (_pepper() + str(pin)).encode('utf-8'),
+                                  bytes.fromhex(salt), int(iterations))
+        return hmac.compare_digest(raw.hex(), expected)
+    except (ValueError, AttributeError):
+        return False
+
+
+_DUMMY_HASH = None
+
+
+def _dummy_check(pin):
+    """Unknown accounts do the same amount of work as real ones, so timing gives nothing away."""
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_pin('00000', b'\x00' * 16)
+    check_pin(_DUMMY_HASH, pin)
+
+
+# ------------------------------------------------------------------ lockouts and rate limits
+def _attempt_key(identifier):
+    """The same person typing 0803..., +234803... or 234803... shares ONE budget of wrong tries."""
+    text = str(identifier or '').strip().lower()
+    return _digest('attempts', normalise_email(text) or normalise_phone(text) or text)
+
+
+def lock_state(db, identifier, now):
+    """('open'|'locked'|'hard', seconds_left). Works identically for unknown and known identifiers."""
+    doc = db.lv2_attempts.find_one({'_id': _attempt_key(identifier)})
+    if not doc:
+        return 'open', 0
+    if doc.get('hard'):
+        return 'hard', 0
+    until = doc.get('locked_until')
+    if until and until > now:
+        return 'locked', int((until - now).total_seconds())
+    return 'open', 0
+
+
+def record_failure(db, identifier, now):
+    key = _attempt_key(identifier)
+    doc = db.lv2_attempts.find_one_and_update(
+        {'_id': key}, {'$inc': {'streak': 1, 'total': 1}, '$set': {'expires_at': now + dt.timedelta(days=30)}},
+        upsert=True, return_document=True)
+    updates = {}
+    if doc['total'] >= 20:
+        updates['hard'] = True
+    if doc['streak'] >= 5:
+        level = doc.get('level', 0)
+        updates['locked_until'] = now + dt.timedelta(minutes=15 * (2 ** min(level, 6)))
+        updates['level'] = level + 1
+        updates['streak'] = 0
+    if updates:
+        db.lv2_attempts.update_one({'_id': key}, {'$set': updates})
+    return doc['total'], bool(updates)
+
+
+def record_success(db, identifier):
+    key = _attempt_key(identifier)
+    db.lv2_attempts.update_one({'_id': key, 'hard': {'$ne': True}}, {'$set': {'streak': 0, 'total': 0, 'level': 0},
+                                                                    '$unset': {'locked_until': ''}})
+
+
+def clear_attempts(db, *identifiers):
+    for identifier in identifiers:
+        db.lv2_attempts.delete_one({'_id': _attempt_key(identifier)})
+
+
+def rate_ok(db, scope, sender, limit, window, now):
+    """Simple per-sender limiter. The sender is kept only as a one-way hash, and only until the window ends."""
+    key = _digest('rate', scope, sender)
+    doc = db.lv2_rate.find_one_and_update({'_id': key, 'expires_at': {'$gt': now}}, {'$inc': {'count': 1}},
+                                         return_document=True)
+    if doc is None:
+        db.lv2_rate.replace_one({'_id': key}, {'_id': key, 'count': 1, 'expires_at': now + window}, upsert=True)
+        return True
+    return doc['count'] <= limit
+
+
+def _sign_in_refusal(db, identifier, now):
+    state, seconds = lock_state(db, identifier, now)
+    if state == 'hard':
+        raise V2Error('Too many wrong tries. Use "Forgot my code" to unlock this account.', 429, 'hard_lock')
+    if state == 'locked':
+        raise V2Error('Too many wrong tries. Try again in %d minutes.' % max(1, (seconds + 59) // 60),
+                      429, 'locked', {'retry_seconds': seconds})
+
+
+# ------------------------------------------------------------------ accounts
+def find_account(db, identifier):
+    text = str(identifier or '').strip()
+    email = normalise_email(text)
+    if email:
+        return db.lv2_accounts.find_one({'email': email})
+    phone = normalise_phone(text)
+    return db.lv2_accounts.find_one({'phone': phone}) if phone else None
+
+
+def create_pending_account(db, name, email, phone, pin, now):
+    """Starts sign-up. An account is not usable until its first payment is confirmed."""
+    name, email, phone = clean_name(name), normalise_email(email), normalise_phone(phone)
+    if not name:
+        raise V2Error('Please enter your name.')
+    if not email:
+        raise V2Error('Please enter a valid email address.')
+    if not phone:
+        raise V2Error('Please enter a valid Nigerian phone number.')
+    problem = pin_problem(pin)
+    if problem:
+        raise V2Error(problem)
+    for field, value in (('email', email), ('phone', phone)):
+        other = db.lv2_accounts.find_one({field: value})
+        if other and other.get('status') == 'active':
+            raise V2Error('An account with this %s already exists. Please sign in instead.' % field, 409, 'exists')
+    fields = {'name': name, 'email': email, 'phone': phone, 'pin_hash': hash_pin(pin), 'status': 'pending',
+              'auto_renew': False, 'laptop_count': 0, 'created_at': now}
+    for field, value in (('email', email), ('phone', phone)):
+        db.lv2_accounts.delete_many({field: value, 'status': 'pending'})
+    account_id = 'acct_' + secrets.token_hex(10)
+    try:
+        db.lv2_accounts.insert_one(dict(fields, _id=account_id))
+    except DuplicateKeyError:
+        raise V2Error('An account with these details already exists. Please sign in instead.', 409, 'exists')
+    return db.lv2_accounts.find_one({'_id': account_id})
+
+
+# ------------------------------------------------------------------ payments
+def new_intent(db, account, channel, now):
+    if channel not in ('card', 'transfer'):
+        raise V2Error('Choose card or bank transfer.')
+    reference = 'lv2-' + secrets.token_hex(12)
+    poll_secret = secrets.token_urlsafe(24)
+    db.lv2_intents.insert_one({'reference': reference, 'account_id': account['_id'], 'channel': channel,
+                               'poll_hash': _digest('poll', poll_secret), 'state': 'pending', 'created_at': now})
+    return reference, poll_secret
+
+
+def intent_for_poll(db, reference, poll_secret):
+    intent = db.lv2_intents.find_one({'reference': str(reference or '')})
+    if not intent or not hmac.compare_digest(intent['poll_hash'], _digest('poll', str(poll_secret or ''))):
+        raise V2Error('Payment not found.', 404)
+    return intent
+
+
+def _parse_paid_at(value, fallback):
+    try:
+        parsed = dt.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        if parsed.tzinfo:
+            parsed = parsed.astimezone(dt.timezone.utc).replace(tzinfo=None)
+        return min(parsed, fallback + dt.timedelta(minutes=5))
+    except (ValueError, TypeError):
+        return fallback
+
+
+def transaction_matches(tx, reference, account):
+    """True only for a real, successful, exactly-priced payment for this account."""
+    metadata = tx.get('metadata') or {}
+    return (tx.get('status') == 'success' and tx.get('reference') == reference
+            and tx.get('amount') == PRICE_KOBO and str(tx.get('currency') or 'NGN').upper() == 'NGN'
+            and metadata.get('product') == 'laptopseal_v2' and metadata.get('account_id') == account['_id']
+            and normalise_email((tx.get('customer') or {}).get('email')) == account['email'])
+
+
+def _card_cipher():
+    key = os.environ.get('LAPTOPSEAL_V2_CARD_KEY', '')
+    return Fernet(key.encode()) if key else None
+
+
+def access_until(db, account_id):
+    latest = None
+    for payment in db.lv2_payments.find({'account_id': account_id, 'status': 'paid'}):
+        if latest is None or payment['period_end'] > latest:
+            latest = payment['period_end']
+    return latest
+
+
+def record_payment(db, account, tx, source, now):
+    """Records one confirmed payment, once. Repeats (webhook + polling, retries) are harmless."""
+    reference = tx['reference']
+    paid_at = _parse_paid_at(tx.get('paid_at'), now)
+    try:
+        db.lv2_payments.insert_one({
+            'reference': reference, 'account_id': account['_id'], 'amount': tx['amount'], 'currency': 'NGN',
+            'channel': tx.get('channel'), 'paid_at': paid_at, 'period_start': paid_at,
+            'period_end': paid_at + PERIOD, 'status': 'paid', 'source': source, 'recorded_at': now})
+        new = True
+    except DuplicateKeyError:
+        new = False
+    update = {'status': 'active', 'access_until': access_until(db, account['_id']), 'last_payment_at': paid_at}
+    auth = tx.get('authorization') or {}
+    cipher = _card_cipher()
+    if new and tx.get('channel') == 'card' and auth.get('reusable') and auth.get('authorization_code') and cipher:
+        # Automatic renewal is switched on by the first card, never silently switched back on later:
+        # a customer who turned it off and then pays by card once keeps their choice.
+        if source == 'signup' or not account.get('card'):
+            update['auto_renew'] = True
+        update['card'] = {'token': cipher.encrypt(auth['authorization_code'].encode()).decode(),
+                          'last4': str(auth.get('last4') or '')[-4:], 'brand': str(auth.get('brand') or auth.get('card_type') or '').strip(),
+                          'reusable': True}
+    db.lv2_accounts.update_one({'_id': account['_id']}, {'$set': update})
+    db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'payment', 'reference': reference,
+                             'new': new, 'source': source})
+    return new
+
+
+def fulfil_intent(db, intent, tx, now):
+    account = db.lv2_accounts.find_one({'_id': intent['account_id']})
+    if not account or not transaction_matches(tx, intent['reference'], account):
+        raise V2Error('Payment could not be confirmed.', 400)
+    record_payment(db, account, tx, 'signup' if account.get('status') == 'pending' else 'renewal', now)
+    db.lv2_intents.update_one({'_id': intent['_id']}, {'$set': {'state': 'paid', 'paid_at': now}})
+    return db.lv2_accounts.find_one({'_id': account['_id']})
+
+
+def licence_end(account):
+    """When a laptop's licence file stops working. Card accounts get a 24 hour retry margin."""
+    end = account.get('access_until')
+    if end is None:
+        return None
+    card = account.get('card') or {}
+    if account.get('auto_renew') and card.get('reusable'):
+        return end + CARD_RETRY_MARGIN
+    return end
+
+
+# ------------------------------------------------------------------ laptops
+def _usable(value):
+    text = str(value or '').strip().lower()
+    if len(text) < 4 or len(set(text)) == 1 or set(text) <= set('0f-_ .'):
+        return None
+    if any(fragment in text for fragment in _JUNK_FRAGMENTS) or text in ('123456789', '1234567890', '0123456789'):
+        return None
+    return text
+
+
+def normalise_components(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    parts = {}
+    for name in COMPONENT_NAMES:
+        value = _usable(raw.get(name))
+        if value:
+            parts[name] = _digest('hw', name, value)
+    install = str(raw.get('install_id') or '').strip().lower()
+    install_hash = _digest('install', install) if len(install) >= 16 else None
+    if len(parts) < MIN_COMPONENT_MATCHES and not install_hash:
+        raise V2Error('This laptop could not be identified. Please try again, or contact support.', 400)
+    return parts, install_hash
+
+
+def _same_laptop(doc, parts, install_hash):
+    if len(parts) >= MIN_COMPONENT_MATCHES:
+        return sum(1 for name, value in parts.items() if doc.get('components', {}).get(name) == value) >= MIN_COMPONENT_MATCHES
+    return bool(install_hash) and doc.get('install') == install_hash
+
+
+def find_laptop(db, account_id, parts, install_hash):
+    for doc in db.lv2_laptops.find({'account_id': account_id}):
+        if _same_laptop(doc, parts, install_hash):
+            return doc
+    return None
+
+
+def activate_laptop(db, account, raw_components, now, label=None, app_version=None, notify=None):
+    """Registers (or re-registers) a laptop on the account. Enforces the 50-laptop limit atomically."""
+    parts, install_hash = normalise_components(raw_components)
+    existing = find_laptop(db, account['_id'], parts, install_hash)
+    if existing and not existing.get('removed_at'):
+        db.lv2_laptops.update_one({'_id': existing['_id']}, {'$set': {
+            'last_seen': now, 'app_version': app_version or existing.get('app_version'),
+            'components': dict(existing.get('components', {}), **parts), 'install': install_hash or existing.get('install')}})
+        return db.lv2_laptops.find_one({'_id': existing['_id']}), False
+    slot = db.lv2_accounts.find_one_and_update(
+        {'_id': account['_id'], 'laptop_count': {'$lt': MAX_LAPTOPS}}, {'$inc': {'laptop_count': 1}})
+    if slot is None:
+        raise V2Error('This account is already using all %d of its laptops. Remove one in My Account first.' % MAX_LAPTOPS,
+                      409, 'laptop_limit')
+    try:
+        if existing:
+            db.lv2_laptops.update_one({'_id': existing['_id']}, {'$set': {
+                'removed_at': None, 'last_seen': now, 'reactivated_at': now,
+                'components': dict(existing.get('components', {}), **parts), 'install': install_hash or existing.get('install')}})
+            laptop_id, created = existing['_id'], False
+        else:
+            laptop_id = 'lap_' + secrets.token_hex(10)
+            db.lv2_laptops.insert_one({'_id': laptop_id, 'account_id': account['_id'], 'components': parts,
+                                       'install': install_hash, 'weak': len(parts) < MIN_COMPONENT_MATCHES,
+                                       'label': (label or '')[:60], 'first_seen': now, 'last_seen': now,
+                                       'removed_at': None, 'app_version': app_version})
+            created = True
+    except Exception:
+        db.lv2_accounts.update_one({'_id': account['_id']}, {'$inc': {'laptop_count': -1}})
+        raise
+    db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'laptop_activated', 'laptop_id': laptop_id})
+    if notify:
+        try:
+            notify(account, db.lv2_laptops.find_one({'_id': laptop_id}), now)
+        except Exception:
+            pass
+    return db.lv2_laptops.find_one({'_id': laptop_id}), created
+
+
+def remove_laptop(db, account_id, laptop_id, now):
+    laptop = db.lv2_laptops.find_one_and_update(
+        {'_id': laptop_id, 'account_id': account_id, 'removed_at': None}, {'$set': {'removed_at': now}})
+    if laptop is None:
+        raise V2Error('That laptop is not on this account.', 404)
+    db.lv2_accounts.update_one({'_id': account_id}, {'$inc': {'laptop_count': -1}})
+    db.lv2_audit.insert_one({'at': now, 'account_id': account_id, 'event': 'laptop_removed', 'laptop_id': laptop_id})
+
+
+def list_laptops(db, account_id):
+    return [d for d in db.lv2_laptops.find({'account_id': account_id}) if not d.get('removed_at')]
+
+
+def account_flags(db, account, now):
+    """Early warnings for the dashboard. They never block anything; the hard limit does that."""
+    laptops = list_laptops(db, account['_id'])
+    new_week = sum(1 for d in laptops if d['first_seen'] >= now - dt.timedelta(days=7))
+    flags = []
+    if new_week > FLAG_NEW_LAPTOPS_7D:
+        flags.append('%d new laptops in 7 days' % new_week)
+    if len(laptops) >= FLAG_TOTAL_LAPTOPS:
+        flags.append('%d laptops in total' % len(laptops))
+    return flags
+
+
+# ------------------------------------------------------------------ licence file
+def _encode(payload):
+    return json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+
+
+def issue_licence(account, laptop, private_key, now):
+    end = licence_end(account)
+    if account.get('status') != 'active' or end is None or end <= now:
+        raise V2Error('Your plan has ended. Please renew to keep using LaptopSeal.', 402, 'expired',
+                      {'access_until': iso(account.get('access_until'))})
+    payload = {'version': 2, 'purpose': PURPOSE, 'account_id': account['_id'], 'laptop_id': laptop['_id'],
+               'issued_at': iso(now), 'valid_until': iso(end)}
+    return {'payload': payload, 'signature': base64.urlsafe_b64encode(private_key.sign(_encode(payload))).decode('ascii')}
+
+
+def verify_licence(licence, public_key, now, laptop_id=None):
+    """What the desktop app does offline. Returns the payload, or None if it is not valid right now."""
+    try:
+        payload, signature = licence['payload'], base64.urlsafe_b64decode(licence['signature'])
+        public_key.verify(signature, _encode(payload))
+        if payload.get('purpose') != PURPOSE or payload.get('version') != 2:
+            return None
+        if laptop_id is not None and payload.get('laptop_id') != laptop_id:
+            return None
+        valid_until = dt.datetime.strptime(payload['valid_until'], '%Y-%m-%dT%H:%M:%SZ')
+        return payload if valid_until > now else None
+    except Exception:
+        return None
+
+
+def licence_session(db, licence, public_key, now, ignore_expiry=False):
+    """Account + laptop behind a presented licence. Used by refresh and account calls."""
+    probe_now = now if not ignore_expiry else dt.datetime(2000, 1, 1)
+    payload = verify_licence(licence or {}, public_key, probe_now)
+    if payload is None:
+        raise V2Error('This licence is not valid. Please sign in again.', 401, 'bad_licence')
+    account = db.lv2_accounts.find_one({'_id': payload['account_id']})
+    laptop = db.lv2_laptops.find_one({'_id': payload['laptop_id'], 'account_id': payload['account_id']})
+    if not account or not laptop or laptop.get('removed_at'):
+        raise V2Error('This laptop is no longer on the account. Please sign in again.', 401, 'removed')
+    return account, laptop
+
+
+def sign_in(db, identifier, pin, raw_components, private_key, now, notify=None, app_version=None, label=None):
+    _sign_in_refusal(db, identifier, now)
+    account = find_account(db, identifier)
+    if account is None or account.get('status') != 'active':
+        _dummy_check(pin)
+        record_failure(db, identifier, now)
+        raise V2Error('Those sign-in details are not correct.', 401, 'bad_login')
+    if not check_pin(account['pin_hash'], pin):
+        record_failure(db, identifier, now)
+        raise V2Error('Those sign-in details are not correct.', 401, 'bad_login')
+    record_success(db, identifier)
+    end = licence_end(account)
+    if end is None or end <= now:
+        raise V2Error('Your plan has ended. Please renew to keep using LaptopSeal.', 402, 'expired',
+                      {'access_until': iso(account.get('access_until'))})
+    laptop, _new = activate_laptop(db, account, raw_components, now, label, app_version, notify)
+    return account, laptop, issue_licence(account, laptop, private_key, now)
+
+
+def refresh_licence(db, licence, raw_components, private_key, now, app_version=None):
+    """Background renewal of a laptop's licence. Needs the old licence and the laptop itself, not the code."""
+    account, laptop = licence_session(db, licence, private_key.public_key(), now, ignore_expiry=True)
+    parts, install_hash = normalise_components(raw_components)
+    if not _same_laptop(laptop, parts, install_hash):
+        raise V2Error('This licence belongs to a different laptop.', 401, 'wrong_laptop')
+    db.lv2_laptops.update_one({'_id': laptop['_id']}, {'$set': {'last_seen': now, 'app_version': app_version or laptop.get('app_version')}})
+    return account, laptop, issue_licence(account, laptop, private_key, now)
+
+
+# ------------------------------------------------------------------ pin management
+def verify_account_pin(db, identifier, pin, now):
+    _sign_in_refusal(db, identifier, now)
+    account = find_account(db, identifier)
+    ok = bool(account) and account.get('status') == 'active' and check_pin(account['pin_hash'], pin)
+    if account is None:
+        _dummy_check(pin)
+    if not ok:
+        record_failure(db, identifier, now)
+        raise V2Error('Those sign-in details are not correct.', 401, 'bad_login')
+    record_success(db, identifier)
+    return account
+
+
+def change_pin(db, account, new_pin, now):
+    problem = pin_problem(new_pin)
+    if problem:
+        raise V2Error(problem)
+    db.lv2_accounts.update_one({'_id': account['_id']}, {'$set': {'pin_hash': hash_pin(new_pin), 'pin_changed_at': now}})
+    clear_attempts(db, account['email'], account['phone'])
+    db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'pin_changed'})
+
+
+def start_pin_reset(db, identifier, now, send_code):
+    """Always looks the same from outside. Only a real account gets an email."""
+    account = find_account(db, identifier)
+    if account is None or account.get('status') != 'active':
+        return
+    code = '%06d' % secrets.randbelow(1000000)
+    db.lv2_resets.replace_one({'_id': account['_id']}, {
+        '_id': account['_id'], 'code_hash': _digest('reset', account['_id'], code), 'tries': 0,
+        'expires_at': now + dt.timedelta(minutes=15)}, upsert=True)
+    send_code(account, code)
+
+
+def confirm_pin_reset(db, identifier, code, new_pin, now):
+    problem = pin_problem(new_pin)
+    if problem:
+        raise V2Error(problem)
+    account = find_account(db, identifier)
+    doc = db.lv2_resets.find_one({'_id': account['_id']}) if account else None
+    if not doc or doc['expires_at'] <= now or doc['tries'] >= 5:
+        raise V2Error('That reset code is not valid. Please ask for a new one.', 400, 'bad_reset')
+    if not hmac.compare_digest(doc['code_hash'], _digest('reset', account['_id'], str(code or '').strip())):
+        db.lv2_resets.update_one({'_id': account['_id']}, {'$inc': {'tries': 1}})
+        raise V2Error('That reset code is not valid. Please ask for a new one.', 400, 'bad_reset')
+    db.lv2_resets.delete_one({'_id': account['_id']})
+    change_pin(db, account, new_pin, now)
+
+
+# ------------------------------------------------------------------ usage data
+def accept_usage(db, laptop, events, now):
+    """Stores uploaded check events. Safe to upload the same batch twice."""
+    if not isinstance(events, list):
+        raise V2Error('Nothing to store.')
+    stored = 0
+    for event in events[:USAGE_BATCH_LIMIT]:
+        if not isinstance(event, dict):
+            continue
+        event_id, check = str(event.get('id') or '')[:64], str(event.get('check') or '')[:60]
+        if not event_id or not check:
+            continue
+        try:
+            happened = dt.datetime.strptime(str(event.get('at')), '%Y-%m-%dT%H:%M:%SZ')
+        except ValueError:
+            happened = now
+        try:
+            db.lv2_usage.insert_one({'laptop_id': laptop['_id'], 'account_id': laptop['account_id'], 'event_id': event_id,
+                                     'check': check, 'at': min(happened, now), 'app_version': str(event.get('version') or '')[:20],
+                                     'received_at': now})
+            stored += 1
+        except DuplicateKeyError:
+            continue
+    return stored

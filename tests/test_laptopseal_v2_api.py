@@ -1,0 +1,330 @@
+"""LaptopSeal 2.0 web API, tested end to end with a fake Paystack, a fake mailbox and a pretend clock."""
+import datetime as dt
+import os
+import unittest
+from unittest import mock
+
+import mongomock
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from flask import Flask
+
+os.environ.setdefault('LAPTOPSEAL_V2_PEPPER', 'test-pepper-for-unit-tests-only')
+import laptopseal_v2 as v2  # noqa: E402
+import laptopseal_v2_api as api  # noqa: E402
+
+v2.PIN_ITERATIONS = 1000        # tests only
+NOW = dt.datetime(2026, 12, 9, 12, 0, 0)
+HW = {'system_uuid': 'AAAA-1111-UUID', 'board_serial': 'BOARD-SERIAL-9', 'disk_serial': 'DISK-SERIAL-77',
+      'cpu_id': 'BFEBFBFF000906EA', 'install_id': 'install-aaaaaaaaaaaaaaaa'}
+HW2 = {'system_uuid': 'BBBB-2222-UUID', 'board_serial': 'BOARD-OTHER-1', 'disk_serial': 'DISK-OTHER-5',
+       'cpu_id': 'BFEBFBFF000A0000', 'install_id': 'install-bbbbbbbbbbbbbbbb'}
+SIGNUP = {'name': 'Ada Obi', 'email': 'ada@example.com', 'phone': '08031234567', 'pin': '48213', 'channel': 'card'}
+
+
+class FakePaystack:
+    def __init__(self):
+        self.initialized, self.results, self.down = {}, {}, False
+
+    def initialize(self, email, amount, reference, channels, metadata):
+        if self.down:
+            raise RuntimeError('down')
+        self.initialized[reference] = {'email': email, 'amount': amount, 'channels': channels, 'metadata': metadata}
+        return {'authorization_url': 'https://checkout.paystack.com/' + reference}
+
+    def verify(self, reference):
+        if self.down:
+            raise RuntimeError('down')
+        return self.results.get(reference, {'status': 'abandoned', 'reference': reference})
+
+    def succeed(self, reference, channel='card', reusable=True, paid_at=NOW, amount=v2.PRICE_KOBO):
+        init = self.initialized[reference]
+        self.results[reference] = {
+            'status': 'success', 'reference': reference, 'amount': amount, 'currency': 'NGN', 'channel': channel,
+            'paid_at': paid_at.isoformat() + 'Z', 'metadata': init['metadata'], 'customer': {'email': init['email']},
+            'authorization': {'authorization_code': 'AUTH_secret999', 'reusable': reusable, 'last4': '4081', 'brand': 'visa'}}
+
+
+class ApiBase(unittest.TestCase):
+    def setUp(self):
+        self.db = mongomock.MongoClient()['lv2_api_test']
+        self.key = Ed25519PrivateKey.generate()
+        self.clock = {'now': NOW}
+        self.mail, self.paystack = [], FakePaystack()
+        patcher = mock.patch.dict(os.environ, {'LAPTOPSEAL_LICENSING_MODE': 'v2', 'LAPTOPSEAL_V2_CARD_KEY': Fernet.generate_key().decode()})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.app = Flask(__name__)
+        self.webhook = api.register_v2_api(
+            self.app, lambda: self.db, lambda to, subject, html, text: self.mail.append((to, subject, text)) or True,
+            paystack=self.paystack, signing_key_loader=lambda: self.key, now_fn=lambda: self.clock['now'])
+        self.client = self.app.test_client()
+
+    def post(self, path, payload=None, **kw):
+        response = self.client.post('/api/v2/' + path, json=payload or {}, **kw)
+        return response.status_code, response.get_json()
+
+    def signup_and_pay(self, **overrides):
+        status, started = self.post('signup/start', dict(SIGNUP, **overrides))
+        self.assertEqual(status, 200, started)
+        self.paystack.succeed(started['reference'], channel='card' if overrides.get('channel', 'card') == 'card' else 'bank_transfer',
+                              reusable=overrides.get('channel', 'card') == 'card')
+        status, done = self.post('payment/status', {'reference': started['reference'], 'poll_secret': started['poll_secret'],
+                                                    'components': HW, 'label': 'Ada laptop 1', 'app_version': '2.0.0'})
+        self.assertEqual(status, 200, done)
+        return started, done
+
+
+class SignupAndPaymentTests(ApiBase):
+    def test_signup_pay_and_unlock_in_one_flow(self):
+        status, started = self.post('signup/start', SIGNUP)
+        self.assertEqual(status, 200)
+        self.assertTrue(started['authorization_url'].startswith('https://checkout.paystack.com/'))
+        sent = self.paystack.initialized[started['reference']]
+        self.assertEqual((sent['amount'], sent['channels'], sent['email']), (200000, ['card'], 'ada@example.com'))
+        self.assertEqual(sent['metadata']['product'], 'laptopseal_v2')
+        poll = {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': HW}
+        self.assertEqual(self.post('payment/status', poll)[1]['state'], 'pending')        # not paid yet
+        self.paystack.succeed(started['reference'])
+        status, done = self.post('payment/status', poll)
+        self.assertEqual((status, done['state']), (200, 'paid'))
+        payload = v2.verify_licence(done['licence'], self.key.public_key(), NOW, done['laptop_id'])
+        self.assertIsNotNone(payload)
+        self.assertEqual(done['account']['access_until'], '2027-01-08T12:00:00Z')
+        self.assertEqual(done['account']['licence_valid_until'], '2027-01-09T12:00:00Z')    # card: +24h margin
+        self.assertTrue(done['account']['auto_renew'])
+        self.assertEqual(done['account']['card_last4'], '4081')
+
+    def test_polling_again_after_payment_is_safe_and_does_not_pay_twice_or_alert_twice(self):
+        started, done = self.signup_and_pay()
+        again = self.post('payment/status', {'reference': started['reference'], 'poll_secret': started['poll_secret'],
+                                             'components': HW})[1]
+        self.assertEqual(again['state'], 'paid')
+        self.assertEqual(self.db.lv2_payments.count_documents({}), 1)
+        self.assertEqual(len([m for m in self.mail if 'New laptop' in m[1]]), 1)
+
+    def test_bank_transfer_signup_has_no_auto_renew_and_no_margin(self):
+        _started, done = self.signup_and_pay(channel='transfer')
+        self.assertFalse(done['account']['auto_renew'])
+        self.assertEqual(done['account']['licence_valid_until'], done['account']['access_until'])
+
+    def test_the_wrong_poll_secret_or_a_guessed_reference_gets_nothing(self):
+        _status, started = self.post('signup/start', SIGNUP)
+        self.paystack.succeed(started['reference'])
+        for payload in ({'reference': started['reference'], 'poll_secret': 'guess'}, {'reference': 'lv2-nope', 'poll_secret': started['poll_secret']}, {}):
+            status, answer = self.post('payment/status', dict(payload, components=HW))
+            self.assertEqual(status, 404)
+            self.assertNotIn('licence', answer)
+
+    def test_a_payment_for_the_wrong_amount_does_not_unlock_anything(self):
+        _status, started = self.post('signup/start', SIGNUP)
+        self.paystack.succeed(started['reference'], amount=100)
+        status, answer = self.post('payment/status', {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': HW})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.db.lv2_accounts.find_one({})['status'], 'pending')
+
+    def test_a_failed_payment_is_reported_and_paystack_being_down_just_means_keep_waiting(self):
+        _status, started = self.post('signup/start', SIGNUP)
+        poll = {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': HW}
+        self.paystack.results[started['reference']] = {'status': 'failed', 'reference': started['reference']}
+        self.assertEqual(self.post('payment/status', poll)[1]['state'], 'failed')
+        self.paystack.down = True
+        self.assertEqual(self.post('payment/status', poll)[1]['state'], 'pending')
+
+    def test_a_declined_card_never_saves_the_card_even_though_paystack_still_sends_a_token(self):
+        # Seen in Paystack's own test mode: a DECLINED payment still comes back with a reusable authorization.
+        _status, started = self.post('signup/start', SIGNUP)
+        init = self.paystack.initialized[started['reference']]
+        self.paystack.results[started['reference']] = {
+            'status': 'failed', 'reference': started['reference'], 'amount': 200000, 'currency': 'NGN', 'channel': 'card',
+            'paid_at': None, 'gateway_response': 'Declined', 'metadata': init['metadata'], 'customer': {'email': init['email']},
+            'authorization': {'authorization_code': 'AUTH_declined', 'reusable': True, 'last4': '0000', 'brand': 'visa'}}
+        poll = {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': HW}
+        self.assertEqual(self.post('payment/status', poll)[1]['state'], 'failed')
+        account = self.db.lv2_accounts.find_one({})
+        self.assertEqual(account['status'], 'pending')
+        self.assertNotIn('card', account)
+        self.assertEqual(self.db.lv2_payments.count_documents({}), 0)
+        self.assertEqual(self.db.lv2_laptops.count_documents({}), 0)
+
+    def test_paystacks_real_timestamp_and_card_type_formats_are_understood(self):
+        # Exactly as Paystack's test mode sent them on 9 December 2026.
+        _status, started = self.post('signup/start', SIGNUP)
+        self.paystack.succeed(started['reference'])
+        self.paystack.results[started['reference']]['paid_at'] = '2026-12-09T01:06:56.000Z'
+        self.paystack.results[started['reference']]['authorization'].update({'card_type': 'visa ', 'brand': 'visa'})
+        _s, done = self.post('payment/status', {'reference': started['reference'], 'poll_secret': started['poll_secret'], 'components': HW})
+        self.assertEqual(done['account']['access_until'], '2027-01-08T01:06:56Z')           # 30 days from the moment of payment
+        self.assertEqual(self.db.lv2_accounts.find_one({})['card']['brand'], 'visa')
+
+    def test_signup_when_paystack_is_down_gives_a_clear_message(self):
+        self.paystack.down = True
+        status, answer = self.post('signup/start', SIGNUP)
+        self.assertEqual(status, 503)
+        self.assertIn('unavailable', answer['error'])
+
+    def test_bad_signup_details_are_refused_with_a_sentence_not_a_crash(self):
+        for change, text in (({'pin': '12345'}, 'too easy'), ({'pin': '1'}, '5 digits'), ({'email': 'x'}, 'email'),
+                             ({'phone': '1'}, 'phone'), ({'name': ''}, 'name'), ({'channel': 'cash'}, 'card or bank')):
+            status, answer = self.post('signup/start', dict(SIGNUP, **change))
+            self.assertEqual(status, 400, change)
+            self.assertIn(text, answer['error'])
+
+    def test_second_signup_with_the_same_email_after_paying_is_refused(self):
+        self.signup_and_pay()
+        status, answer = self.post('signup/start', SIGNUP)
+        self.assertEqual((status, answer['code']), (409, 'exists'))
+
+    def test_the_webhook_route_confirms_with_paystack_and_is_safe_to_repeat(self):
+        _status, started = self.post('signup/start', SIGNUP)
+        self.assertEqual(self.webhook({'reference': started['reference']})[1], 200)       # not paid: nothing happens
+        self.assertEqual(self.db.lv2_accounts.find_one({})['status'], 'pending')
+        self.paystack.succeed(started['reference'])
+        self.assertEqual(self.webhook({'reference': started['reference']}), ({'success': True}, 200))
+        self.assertEqual(self.db.lv2_accounts.find_one({})['status'], 'active')
+        self.assertEqual(self.webhook({'reference': started['reference']})[0].get('duplicate'), True)
+        self.assertEqual(self.webhook({'reference': 'unknown'})[1], 404)
+        self.assertEqual(self.db.lv2_payments.count_documents({}), 1)
+
+    def test_when_the_licensing_mode_is_not_v2_every_route_is_a_404_and_the_webhook_ignores_it(self):
+        with mock.patch.dict(os.environ, {'LAPTOPSEAL_LICENSING_MODE': 'legacy'}):
+            for path in ('signup/start', 'signin', 'payment/status', 'account', 'usage/upload'):
+                self.assertEqual(self.post(path, SIGNUP)[0], 404, path)
+            self.assertEqual(self.webhook({'reference': 'x'}), ({'success': True, 'ignored': True}, 200))
+        os.environ.pop('LAPTOPSEAL_LICENSING_MODE', None)
+        self.assertEqual(self.post('signin', {})[0], 404)
+
+
+class SignInTests(ApiBase):
+    def test_signin_on_a_second_laptop_alerts_the_owner_and_both_licences_work(self):
+        self.signup_and_pay()
+        status, second = self.post('signin', {'identifier': '0803 123 4567', 'pin': '48213', 'components': HW2, 'label': 'Shop laptop 2'})
+        self.assertEqual(status, 200, second)
+        self.assertIsNotNone(v2.verify_licence(second['licence'], self.key.public_key(), NOW, second['laptop_id']))
+        alerts = [m for m in self.mail if m[1].startswith('New laptop')]
+        self.assertEqual(len(alerts), 2)                                                  # first and second laptop
+        self.assertEqual(alerts[1][0], 'ada@example.com')
+        self.assertIn('Shop laptop 2', alerts[1][2])
+
+    def test_wrong_code_then_lockout_returns_429_without_saying_whether_the_account_exists(self):
+        self.signup_and_pay()
+        for _ in range(5):
+            self.assertEqual(self.post('signin', {'identifier': 'ada@example.com', 'pin': '11222', 'components': HW})[0], 401)
+        status, answer = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW})
+        self.assertEqual((status, answer['code']), (429, 'locked'))
+        for _ in range(5):
+            self.post('signin', {'identifier': 'ghost@example.com', 'pin': '11222', 'components': HW})
+        status, ghost = self.post('signin', {'identifier': 'ghost@example.com', 'pin': '48213', 'components': HW})
+        self.assertEqual((status, ghost['code']), (429, 'locked'))
+
+    def test_one_connection_cannot_hammer_the_door_forever(self):
+        for _ in range(60):
+            self.post('signin', {'identifier': 'x%d@example.com' % _, 'pin': '11222', 'components': HW})
+        status, answer = self.post('signin', {'identifier': 'y@example.com', 'pin': '11222', 'components': HW})
+        self.assertEqual((status, answer['code']), (429, 'rate_limited'))
+
+    def test_responses_never_contain_secrets(self):
+        started, done = self.signup_and_pay()
+        text = str(done) + str(self.post('account', {'licence': done['licence']})[1])
+        for secret in ('pin_hash', 'pbkdf2', 'AUTH_secret999', 'token', '48213', 'poll_hash'):
+            self.assertNotIn(secret, text)
+
+    def test_full_52nd_laptop_story_returns_a_clear_message(self):
+        started, done = self.signup_and_pay()
+        for number in range(49):
+            hw = {'system_uuid': 'U-%04d' % number, 'board_serial': 'B-%04d' % number, 'disk_serial': 'D-%04d' % number, 'cpu_id': 'C-%04d' % number}
+            self.assertEqual(self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': hw})[0], 200)
+        status, answer = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2})
+        self.assertEqual((status, answer['code']), (409, 'laptop_limit'))
+        self.assertIn('Remove one', answer['error'])
+
+
+class AccountScreenTests(ApiBase):
+    def setUp(self):
+        super().setUp()
+        _started, self.done = self.signup_and_pay()
+        _s, self.second = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2, 'label': 'Laptop 2'})
+
+    def test_my_account_lists_laptops_and_marks_this_one(self):
+        status, view = self.post('account', {'licence': self.done['licence']})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(view['laptops']), 2)
+        self.assertEqual([x['this_laptop'] for x in view['laptops']], [True, False])
+        self.assertEqual(view['email'], 'ada@example.com')
+
+    def test_removing_a_laptop_needs_the_code_and_then_locks_that_laptop_out(self):
+        target = self.second['laptop_id']
+        self.assertEqual(self.post('account/laptops/remove', {'licence': self.done['licence'], 'pin': '11222', 'laptop_id': target})[0], 401)
+        self.assertEqual(self.post('account/laptops/remove', {'licence': self.done['licence'], 'pin': '48213', 'laptop_id': target})[0], 200)
+        status, refused = self.post('licence/refresh', {'licence': self.second['licence'], 'components': HW2})
+        self.assertEqual((status, refused['code']), (401, 'removed'))
+        self.assertEqual(self.post('licence/refresh', {'licence': self.done['licence'], 'components': HW})[0], 200)
+
+    def test_a_licence_copied_to_another_laptop_cannot_refresh(self):
+        status, answer = self.post('licence/refresh', {'licence': self.done['licence'], 'components': HW2})
+        self.assertEqual((status, answer['code']), (401, 'wrong_laptop'))
+
+    def test_a_forged_licence_gets_nothing(self):
+        forged = {'payload': dict(self.done['licence']['payload'], account_id='acct_someoneelse'), 'signature': self.done['licence']['signature']}
+        for path in ('account', 'licence/refresh', 'usage/upload'):
+            self.assertEqual(self.post(path, {'licence': forged, 'components': HW})[0], 401, path)
+
+    def test_changing_the_code_needs_the_old_one_and_the_new_one_works(self):
+        self.assertEqual(self.post('account/pin/change', {'licence': self.done['licence'], 'pin': '00000', 'new_pin': '90817'})[0], 401)
+        self.assertEqual(self.post('account/pin/change', {'licence': self.done['licence'], 'pin': '48213', 'new_pin': '12345'})[0], 400)
+        self.assertEqual(self.post('account/pin/change', {'licence': self.done['licence'], 'pin': '48213', 'new_pin': '90817'})[0], 200)
+        self.assertEqual(self.post('signin', {'identifier': 'ada@example.com', 'pin': '90817', 'components': HW})[0], 200)
+        self.assertEqual(self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW})[0], 401)
+
+    def test_auto_renew_switch_needs_the_code_and_a_saved_card(self):
+        base = {'licence': self.done['licence'], 'pin': '48213'}
+        self.assertEqual(self.post('account/autorenew', dict(base, enabled=False))[1]['auto_renew'], False)
+        self.assertEqual(self.post('account/autorenew', dict(base, enabled=True))[1]['auto_renew'], True)
+        self.assertEqual(self.post('account/autorenew', {'licence': self.done['licence'], 'pin': '11222', 'enabled': False})[0], 401)
+
+    def test_auto_renew_cannot_be_switched_on_without_a_saved_card(self):
+        self.setUp.__func__(self) if False else None
+        db_account = self.db.lv2_accounts.find_one({})
+        self.db.lv2_accounts.update_one({'_id': db_account['_id']}, {'$unset': {'card': ''}})
+        status, answer = self.post('account/autorenew', {'licence': self.done['licence'], 'pin': '48213', 'enabled': True})
+        self.assertEqual((status, answer['code']), (409, 'no_card'))
+
+    def test_usage_upload_works_and_is_safe_to_repeat_even_after_the_plan_ended(self):
+        events = [{'id': 'e1', 'check': 'ssd', 'at': '2026-12-09T09:00:00Z'}]
+        self.assertEqual(self.post('usage/upload', {'licence': self.done['licence'], 'events': events})[1]['stored'], 1)
+        self.clock['now'] = NOW + dt.timedelta(days=90)
+        self.assertEqual(self.post('usage/upload', {'licence': self.done['licence'], 'events': events})[1]['stored'], 0)
+
+
+class RenewalAndResetTests(ApiBase):
+    def test_after_the_plan_ends_signin_says_so_then_pay_renew_and_poll_gives_a_new_licence(self):
+        _started, done = self.signup_and_pay(channel='transfer')
+        self.clock['now'] = NOW + dt.timedelta(days=31)
+        status, answer = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW})
+        self.assertEqual((status, answer['code']), (402, 'expired'))
+        self.assertEqual(self.post('pay/renew', {'identifier': 'ada@example.com', 'pin': '11222', 'channel': 'transfer'})[0], 401)
+        status, renew = self.post('pay/renew', {'identifier': 'ada@example.com', 'pin': '48213', 'channel': 'transfer'})
+        self.assertEqual(status, 200)
+        self.paystack.succeed(renew['reference'], channel='bank_transfer', reusable=False, paid_at=self.clock['now'])
+        status, fresh = self.post('payment/status', {'reference': renew['reference'], 'poll_secret': renew['poll_secret'], 'components': HW})
+        self.assertEqual((status, fresh['state']), (200, 'paid'))
+        self.assertEqual(fresh['account']['access_until'], '2027-02-08T12:00:00Z')
+        self.assertEqual(self.db.lv2_laptops.count_documents({}), 1)                       # same laptop recognised
+
+    def test_forgotten_code_flow_by_email(self):
+        self.signup_and_pay()
+        status, answer = self.post('pin/reset/start', {'identifier': 'nobody@example.com'})
+        ghost_mail = len(self.mail)
+        status2, answer2 = self.post('pin/reset/start', {'identifier': 'ada@example.com'})
+        self.assertEqual((status, answer), (status2, answer2))                              # identical from outside
+        resets = [m for m in self.mail if 'reset code' in m[1]]
+        self.assertEqual(len(resets), 1)
+        self.assertEqual(resets[0][0], 'ada@example.com')
+        code = resets[0][2].split('is ')[1][:6]
+        self.assertEqual(self.post('pin/reset/confirm', {'identifier': 'ada@example.com', 'code': '000000', 'new_pin': '90817'})[0], 400)
+        self.assertEqual(self.post('pin/reset/confirm', {'identifier': 'ada@example.com', 'code': code, 'new_pin': '90817'})[0], 200)
+        self.assertEqual(self.post('signin', {'identifier': 'ada@example.com', 'pin': '90817', 'components': HW})[0], 200)
+
+
+if __name__ == '__main__':
+    unittest.main()
