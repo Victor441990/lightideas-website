@@ -256,7 +256,35 @@ class SignInTests(ApiBase):
             self.assertEqual(self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': hw})[0], 200)
         status, answer = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2})
         self.assertEqual((status, answer['code']), (409, 'laptop_limit'))
-        self.assertIn('Remove one', answer['error'])
+        self.assertIn('does not give a place back', answer['error'])
+
+    def test_removing_laptops_never_makes_room_and_the_account_screen_shows_the_lifetime_count(self):
+        started, done = self.signup_and_pay()
+        ids = []
+        for number in range(49):
+            hw = {'system_uuid': 'U-%04d' % number, 'board_serial': 'B-%04d' % number, 'disk_serial': 'D-%04d' % number, 'cpu_id': 'C-%04d' % number}
+            ids.append(self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': hw})[1]['laptop_id'])
+        for laptop_id in ids[:5]:
+            self.assertEqual(self.post('account/laptops/remove', {'licence': done['licence'], 'pin': '48213', 'laptop_id': laptop_id})[0], 200)
+        view = self.post('account', {'licence': done['licence']})[1]
+        self.assertEqual((view['laptops_used'], len(view['laptops']), len(view['removed_laptops']), view['max_laptops']), (50, 45, 5, 50))
+        status, answer = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2})
+        self.assertEqual((status, answer['code']), (409, 'laptop_limit'))
+
+    def test_a_removed_laptop_cannot_sign_back_in_but_the_owner_can_restore_it_with_the_code(self):
+        started, done = self.signup_and_pay()
+        second = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2})[1]
+        base = {'licence': done['licence'], 'laptop_id': second['laptop_id']}
+        self.assertEqual(self.post('account/laptops/remove', dict(base, pin='48213'))[0], 200)
+        status, answer = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2})
+        self.assertEqual((status, answer['code']), (403, 'laptop_removed'))
+        self.assertIn('owner can restore it', answer['error'])
+        self.assertEqual(self.post('licence/refresh', {'licence': second['licence'], 'components': HW2})[1]['code'], 'removed')
+        self.assertEqual(self.post('account/laptops/restore', dict(base, pin='11222'))[0], 401)          # needs the code
+        self.assertEqual(self.post('account/laptops/restore', dict(base, pin='48213'))[0], 200)
+        self.assertEqual(self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2})[0], 200)
+        self.assertEqual(self.post('account', {'licence': done['licence']})[1]['laptops_used'], 2)          # never changed
+        self.assertEqual(self.post('account/laptops/restore', dict(base, pin='48213'))[0], 404)            # nothing to restore
 
 
 class AccountScreenTests(ApiBase):

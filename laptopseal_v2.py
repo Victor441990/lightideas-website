@@ -386,10 +386,16 @@ def find_laptop(db, account_id, parts, install_hash):
 
 
 def activate_laptop(db, account, raw_components, now, label=None, app_version=None, notify=None):
-    """Registers (or re-registers) a laptop on the account. Enforces the 50-laptop limit atomically."""
+    """Registers a laptop on the account. The 50-laptop limit counts EVERY laptop ever activated on the account,
+    for life: removing a laptop stops it working but never gives its place back. Enforced atomically."""
     parts, install_hash = normalise_components(raw_components)
     existing = find_laptop(db, account['_id'], parts, install_hash)
-    if existing and not existing.get('removed_at'):
+    if existing and existing.get('removed_at'):
+        # Removal means "stop this laptop working". Without this, anyone who knows the code could just sign the
+        # removed laptop back in. Only the owner can bring it back (restore_laptop), and that costs no new place.
+        raise V2Error('This laptop was removed from the account. The account owner can restore it from My Account on another laptop.',
+                      403, 'laptop_removed')
+    if existing:
         db.lv2_laptops.update_one({'_id': existing['_id']}, {'$set': {
             'last_seen': now, 'app_version': app_version or existing.get('app_version'),
             'components': dict(existing.get('components', {}), **parts), 'install': install_hash or existing.get('install')}})
@@ -397,21 +403,15 @@ def activate_laptop(db, account, raw_components, now, label=None, app_version=No
     slot = db.lv2_accounts.find_one_and_update(
         {'_id': account['_id'], 'laptop_count': {'$lt': MAX_LAPTOPS}}, {'$inc': {'laptop_count': 1}})
     if slot is None:
-        raise V2Error('This account is already using all %d of its laptops. Remove one in My Account first.' % MAX_LAPTOPS,
+        raise V2Error('This account has already used all %d of its laptop places. Removing a laptop does not give a place back.' % MAX_LAPTOPS,
                       409, 'laptop_limit')
     try:
-        if existing:
-            db.lv2_laptops.update_one({'_id': existing['_id']}, {'$set': {
-                'removed_at': None, 'last_seen': now, 'reactivated_at': now,
-                'components': dict(existing.get('components', {}), **parts), 'install': install_hash or existing.get('install')}})
-            laptop_id, created = existing['_id'], False
-        else:
-            laptop_id = 'lap_' + secrets.token_hex(10)
-            db.lv2_laptops.insert_one({'_id': laptop_id, 'account_id': account['_id'], 'components': parts,
-                                       'install': install_hash, 'weak': len(parts) < MIN_COMPONENT_MATCHES,
-                                       'label': (label or '')[:60], 'first_seen': now, 'last_seen': now,
-                                       'removed_at': None, 'app_version': app_version})
-            created = True
+        laptop_id = 'lap_' + secrets.token_hex(10)
+        db.lv2_laptops.insert_one({'_id': laptop_id, 'account_id': account['_id'], 'components': parts,
+                                   'install': install_hash, 'weak': len(parts) < MIN_COMPONENT_MATCHES,
+                                   'label': (label or '')[:60], 'first_seen': now, 'last_seen': now,
+                                   'removed_at': None, 'app_version': app_version})
+        created = True
     except Exception:
         db.lv2_accounts.update_one({'_id': account['_id']}, {'$inc': {'laptop_count': -1}})
         raise
@@ -425,27 +425,40 @@ def activate_laptop(db, account, raw_components, now, label=None, app_version=No
 
 
 def remove_laptop(db, account_id, laptop_id, now):
+    """Stops a laptop working. It does NOT change the account's lifetime laptop count."""
     laptop = db.lv2_laptops.find_one_and_update(
         {'_id': laptop_id, 'account_id': account_id, 'removed_at': None}, {'$set': {'removed_at': now}})
     if laptop is None:
         raise V2Error('That laptop is not on this account.', 404)
-    db.lv2_accounts.update_one({'_id': account_id}, {'$inc': {'laptop_count': -1}})
     db.lv2_audit.insert_one({'at': now, 'account_id': account_id, 'event': 'laptop_removed', 'laptop_id': laptop_id})
+
+
+def restore_laptop(db, account_id, laptop_id, now):
+    """Owner undoes a removal (for example the wrong laptop was removed). Costs no new place: it was always counted."""
+    laptop = db.lv2_laptops.find_one_and_update(
+        {'_id': laptop_id, 'account_id': account_id, 'removed_at': {'$ne': None}}, {'$set': {'removed_at': None, 'restored_at': now}})
+    if laptop is None:
+        raise V2Error('That laptop is not on the removed list.', 404)
+    db.lv2_audit.insert_one({'at': now, 'account_id': account_id, 'event': 'laptop_restored', 'laptop_id': laptop_id})
 
 
 def list_laptops(db, account_id):
     return [d for d in db.lv2_laptops.find({'account_id': account_id}) if not d.get('removed_at')]
 
 
+def list_removed_laptops(db, account_id):
+    return [d for d in db.lv2_laptops.find({'account_id': account_id}) if d.get('removed_at')]
+
+
 def account_flags(db, account, now):
     """Early warnings for the dashboard. They never block anything; the hard limit does that."""
-    laptops = list_laptops(db, account['_id'])
-    new_week = sum(1 for d in laptops if d['first_seen'] >= now - dt.timedelta(days=7))
+    everything = list(db.lv2_laptops.find({'account_id': account['_id']}))       # removed ones still count
+    new_week = sum(1 for d in everything if d['first_seen'] >= now - dt.timedelta(days=7))
     flags = []
     if new_week > FLAG_NEW_LAPTOPS_7D:
         flags.append('%d new laptops in 7 days' % new_week)
-    if len(laptops) >= FLAG_TOTAL_LAPTOPS:
-        flags.append('%d laptops in total' % len(laptops))
+    if len(everything) >= FLAG_TOTAL_LAPTOPS:
+        flags.append('%d laptops used in total' % len(everything))
     return flags
 
 

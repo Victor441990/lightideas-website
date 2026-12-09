@@ -95,7 +95,7 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
 
     def notify_new_laptop(account, laptop, now):
         label = html.escape(laptop.get('label') or 'a laptop')
-        text = ('A new laptop was activated on your LaptopSeal account.\n\nLaptop: %s\nTime: %s\nLaptops on the account: %d of %d\n\n'
+        text = ('A new laptop was activated on your LaptopSeal account.\n\nLaptop: %s\nTime: %s\nLaptop places used: %d of %d (this number never goes down, even if a laptop is removed)\n\n'
                 'If this was not you, open My Account in LaptopSeal and remove the laptop, then change your 5-digit code.'
                 % (laptop.get('label') or 'a laptop', _lagos(now), account.get('laptop_count', 0) + 1, v2.MAX_LAPTOPS))
         send_email(account['email'], 'New laptop activated on your LaptopSeal account',
@@ -207,11 +207,15 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
     def account_view():
         limit('account', 120)
         account, laptop = session_from_licence(body())
-        laptops = [{'id': d['_id'], 'label': d.get('label') or 'Laptop', 'first_seen': v2.iso(d['first_seen']),
+        def row(d):
+            return {'id': d['_id'], 'label': d.get('label') or 'Laptop', 'first_seen': v2.iso(d['first_seen']),
                     'last_seen': v2.iso(d['last_seen']), 'this_laptop': d['_id'] == laptop['_id']}
-                   for d in v2.list_laptops(db(), account['_id'])]
         result = summary(account)
-        result.update({'success': True, 'email': account['email'], 'laptops': laptops})
+        # laptops_used is a LIFETIME count: removing a laptop never gives a place back.
+        result.update({'success': True, 'email': account['email'],
+                       'laptops': [row(d) for d in v2.list_laptops(db(), account['_id'])],
+                       'removed_laptops': [row(d) for d in v2.list_removed_laptops(db(), account['_id'])],
+                       'laptops_used': account.get('laptop_count', 0)})
         return jsonify(result)
 
     def pin_checked_session(data):
@@ -225,6 +229,14 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
         data = body()
         account, _laptop = pin_checked_session(data)
         v2.remove_laptop(db(), account['_id'], str(data.get('laptop_id') or ''), clock())
+        return jsonify({'success': True})
+
+    @blueprint.route('/account/laptops/restore', methods=['POST'])
+    def laptop_restore():
+        limit('manage', 60)
+        data = body()
+        account, _laptop = pin_checked_session(data)
+        v2.restore_laptop(db(), account['_id'], str(data.get('laptop_id') or ''), clock())
         return jsonify({'success': True})
 
     @blueprint.route('/account/pin/change', methods=['POST'])

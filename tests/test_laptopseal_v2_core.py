@@ -456,33 +456,104 @@ class LaptopTests(Base):
         with self.assertRaises(v2.V2Error):
             v2.activate_laptop(self.db, self.account, {'system_uuid': 'Default string'}, NOW)
 
-    def test_the_51st_laptop_is_refused_and_removing_one_frees_a_slot(self):
+    def fill(self, how_many):
         ids = []
-        for number in range(v2.MAX_LAPTOPS):
+        for number in range(how_many):
             laptop, _ = v2.activate_laptop(self.db, self.account, {
                 'system_uuid': 'UUID-%04d' % number, 'board_serial': 'BOARD-%04d' % number,
                 'disk_serial': 'DISK-%04d' % number, 'cpu_id': 'CPU-%04d' % number}, NOW)
             ids.append(laptop['_id'])
+        return ids
+
+    def count(self):
+        return self.db.lv2_accounts.find_one({'_id': self.account['_id']})['laptop_count']
+
+    def test_the_51st_laptop_is_refused(self):
+        self.fill(v2.MAX_LAPTOPS)
         extra = {'system_uuid': 'UUID-X', 'board_serial': 'BOARD-X', 'disk_serial': 'DISK-X', 'cpu_id': 'CPU-X'}
         with self.assertRaises(v2.V2Error) as caught:
             v2.activate_laptop(self.db, self.account, extra, NOW)
         self.assertEqual(caught.exception.code, 'laptop_limit')
         self.assertEqual(self.db.lv2_laptops.count_documents({}), 50)
-        self.assertEqual(self.db.lv2_accounts.find_one({'_id': self.account['_id']})['laptop_count'], 50)
-        v2.remove_laptop(self.db, self.account['_id'], ids[0], NOW)
-        v2.activate_laptop(self.db, self.account, extra, NOW)
-        self.assertEqual(len(v2.list_laptops(self.db, self.account['_id'])), 50)
+        self.assertEqual(self.count(), 50)
 
-    def test_a_removed_laptop_can_come_back_if_there_is_room(self):
+    def test_the_limit_is_for_life_removing_a_laptop_never_gives_its_place_back(self):
+        ids = self.fill(v2.MAX_LAPTOPS)
+        extra = {'system_uuid': 'UUID-X', 'board_serial': 'BOARD-X', 'disk_serial': 'DISK-X', 'cpu_id': 'CPU-X'}
+        # remove laptops one after another, trying to slip a new one in each time: it must never work
+        for laptop_id in ids[:10]:
+            v2.remove_laptop(self.db, self.account['_id'], laptop_id, NOW)
+            with self.assertRaises(v2.V2Error) as caught:
+                v2.activate_laptop(self.db, self.account, extra, NOW)
+            self.assertEqual(caught.exception.code, 'laptop_limit')
+        self.assertEqual(self.count(), 50)                                   # still 50 places used
+        self.assertEqual(len(v2.list_laptops(self.db, self.account['_id'])), 40)
+        self.assertEqual(len(v2.list_removed_laptops(self.db, self.account['_id'])), 10)
+        self.assertEqual(self.db.lv2_laptops.count_documents({}), 50)         # and none was ever deleted
+
+    def test_removing_only_stops_the_laptop_and_does_not_touch_the_count(self):
         laptop, _ = v2.activate_laptop(self.db, self.account, HW_A, NOW)
+        self.assertEqual(self.count(), 1)
         v2.remove_laptop(self.db, self.account['_id'], laptop['_id'], NOW)
-        back, created = v2.activate_laptop(self.db, self.account, HW_A, NOW)
-        self.assertFalse(created)
-        self.assertEqual(back['_id'], laptop['_id'])
-        self.assertIsNone(back['removed_at'])
-        self.assertEqual(self.db.lv2_accounts.find_one({'_id': self.account['_id']})['laptop_count'], 1)
+        self.assertEqual(self.count(), 1)
+        with self.assertRaises(v2.V2Error) as again:
+            v2.remove_laptop(self.db, self.account['_id'], laptop['_id'], NOW)   # already removed
+        self.assertEqual(again.exception.status, 404)
         with self.assertRaises(v2.V2Error):
             v2.remove_laptop(self.db, self.account['_id'], 'lap_nope', NOW)
+        self.assertEqual(self.count(), 1)
+
+    def test_a_removed_laptop_cannot_sign_itself_back_in_even_with_the_right_code(self):
+        self.fill(1)
+        laptop, _ = v2.activate_laptop(self.db, self.account, HW_A, NOW)
+        v2.remove_laptop(self.db, self.account['_id'], laptop['_id'], NOW)
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.activate_laptop(self.db, self.account, HW_A, NOW)
+        self.assertEqual((caught.exception.status, caught.exception.code), (403, 'laptop_removed'))
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.sign_in(self.db, 'ada@example.com', '48213', HW_A, self.key, NOW)
+        self.assertEqual(caught.exception.code, 'laptop_removed')
+        self.assertEqual(self.count(), 2)                                    # no new place used, nothing changed
+
+    def test_a_removed_laptop_that_is_part_swapped_is_still_recognised_as_removed(self):
+        laptop, _ = v2.activate_laptop(self.db, self.account, HW_A, NOW)
+        v2.remove_laptop(self.db, self.account['_id'], laptop['_id'], NOW)
+        swapped = dict(HW_A, disk_serial='NEW-SSD-SERIAL-1', install_id='install-reinstalled-xxxx')
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.activate_laptop(self.db, self.account, swapped, NOW)
+        self.assertEqual(caught.exception.code, 'laptop_removed')
+
+    def test_the_owner_can_restore_a_removed_laptop_and_it_costs_no_place_even_when_the_account_is_full(self):
+        ids = self.fill(v2.MAX_LAPTOPS)
+        v2.remove_laptop(self.db, self.account['_id'], ids[5], NOW)
+        self.assertEqual(self.count(), 50)
+        v2.restore_laptop(self.db, self.account['_id'], ids[5], NOW)
+        self.assertEqual(self.count(), 50)                                   # never changed
+        self.assertEqual(len(v2.list_laptops(self.db, self.account['_id'])), 50)
+        # and the restored laptop works again
+        again, created = v2.activate_laptop(self.db, self.account, {
+            'system_uuid': 'UUID-0005', 'board_serial': 'BOARD-0005', 'disk_serial': 'DISK-0005', 'cpu_id': 'CPU-0005'}, NOW)
+        self.assertEqual((again['_id'], created), (ids[5], False))
+        with self.assertRaises(v2.V2Error) as caught:                        # restoring something not removed
+            v2.restore_laptop(self.db, self.account['_id'], ids[5], NOW)
+        self.assertEqual(caught.exception.status, 404)
+
+    def test_restoring_another_accounts_laptop_is_refused(self):
+        laptop, _ = v2.activate_laptop(self.db, self.account, HW_A, NOW)
+        v2.remove_laptop(self.db, self.account['_id'], laptop['_id'], NOW)
+        other = self.paid_account('bola@example.com', '08099999999')
+        with self.assertRaises(v2.V2Error):
+            v2.restore_laptop(self.db, other['_id'], laptop['_id'], NOW)
+
+    def test_a_removed_laptop_stops_working_at_its_next_refresh(self):
+        laptop, _ = v2.activate_laptop(self.db, self.account, HW_A, NOW)
+        lic = v2.issue_licence(self.account, laptop, self.key, NOW, HW_A)
+        v2.remove_laptop(self.db, self.account['_id'], laptop['_id'], NOW)
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.refresh_licence(self.db, lic, HW_A, self.key, NOW)
+        self.assertEqual(caught.exception.code, 'removed')
+        v2.restore_laptop(self.db, self.account['_id'], laptop['_id'], NOW)
+        v2.refresh_licence(self.db, lic, HW_A, self.key, NOW)               # works again once the owner restores it
 
     def test_one_account_cannot_remove_another_accounts_laptop(self):
         laptop, _ = v2.activate_laptop(self.db, self.account, HW_A, NOW)
@@ -514,7 +585,11 @@ class LaptopTests(Base):
                 'system_uuid': 'U-%04d' % number, 'board_serial': 'B-%04d' % number,
                 'disk_serial': 'D-%04d' % number, 'cpu_id': 'C-%04d' % number}, NOW)
         later = v2.account_flags(self.db, self.account, NOW + dt.timedelta(days=8))
-        self.assertEqual(later, ['40 laptops in total'])
+        self.assertEqual(later, ['40 laptops used in total'])
+        # removing laptops does not make the warnings go away: they count for life
+        for laptop in v2.list_laptops(self.db, self.account['_id'])[:30]:
+            v2.remove_laptop(self.db, self.account['_id'], laptop['_id'], NOW)
+        self.assertEqual(v2.account_flags(self.db, self.account, NOW + dt.timedelta(days=8)), ['40 laptops used in total'])
 
 
 class UsageTests(Base):
