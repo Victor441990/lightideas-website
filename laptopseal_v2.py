@@ -454,13 +454,31 @@ def _encode(payload):
     return json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
 
 
-def issue_licence(account, laptop, private_key, now):
+def fingerprint_digests(laptop_id, raw_components):
+    """Digests of this laptop's hardware parts, written INTO the signed licence. The desktop app recomputes them
+    from the machine it is running on, so a licence file copied to another laptop stops working there, offline.
+    No secret is needed: each digest also mixes in the laptop id, so it is useless for anything else."""
+    raw = raw_components if isinstance(raw_components, dict) else {}
+    digests = {}
+    for name in COMPONENT_NAMES:
+        value = _usable(raw.get(name))
+        if value:
+            digests[name] = hashlib.sha256(('lv2fp|%s|%s|%s' % (laptop_id, name, value)).encode('utf-8')).hexdigest()[:32]
+    install = str(raw.get('install_id') or '').strip().lower()
+    if len(install) >= 16:
+        digests['install_id'] = hashlib.sha256(('lv2fp|%s|install_id|%s' % (laptop_id, install)).encode('utf-8')).hexdigest()[:32]
+    return digests
+
+
+def issue_licence(account, laptop, private_key, now, raw_components=None):
     end = licence_end(account)
     if account.get('status') != 'active' or end is None or end <= now:
         raise V2Error('Your plan has ended. Please renew to keep using LaptopSeal.', 402, 'expired',
                       {'access_until': iso(account.get('access_until'))})
     payload = {'version': 2, 'purpose': PURPOSE, 'account_id': account['_id'], 'laptop_id': laptop['_id'],
                'issued_at': iso(now), 'valid_until': iso(end)}
+    if raw_components is not None:
+        payload['fp'] = fingerprint_digests(laptop['_id'], raw_components)
     return {'payload': payload, 'signature': base64.urlsafe_b64encode(private_key.sign(_encode(payload))).decode('ascii')}
 
 
@@ -508,7 +526,7 @@ def sign_in(db, identifier, pin, raw_components, private_key, now, notify=None, 
         raise V2Error('Your plan has ended. Please renew to keep using LaptopSeal.', 402, 'expired',
                       {'access_until': iso(account.get('access_until'))})
     laptop, _new = activate_laptop(db, account, raw_components, now, label, app_version, notify)
-    return account, laptop, issue_licence(account, laptop, private_key, now)
+    return account, laptop, issue_licence(account, laptop, private_key, now, raw_components)
 
 
 def refresh_licence(db, licence, raw_components, private_key, now, app_version=None):
@@ -518,7 +536,7 @@ def refresh_licence(db, licence, raw_components, private_key, now, app_version=N
     if not _same_laptop(laptop, parts, install_hash):
         raise V2Error('This licence belongs to a different laptop.', 401, 'wrong_laptop')
     db.lv2_laptops.update_one({'_id': laptop['_id']}, {'$set': {'last_seen': now, 'app_version': app_version or laptop.get('app_version')}})
-    return account, laptop, issue_licence(account, laptop, private_key, now)
+    return account, laptop, issue_licence(account, laptop, private_key, now, raw_components)
 
 
 # ------------------------------------------------------------------ pin management

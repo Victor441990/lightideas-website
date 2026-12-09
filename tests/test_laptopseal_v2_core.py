@@ -210,6 +210,28 @@ class LicenceTests(Base):
         self.assertIsNone(v2.verify_licence({'payload': {}}, public, later))
         self.assertIsNone(v2.verify_licence(None, public, later))
 
+    def test_the_signed_licence_carries_hardware_digests_but_never_the_raw_serials(self):
+        account = self.paid_account()
+        laptop, _ = v2.activate_laptop(self.db, account, HW_A, NOW)
+        lic = v2.issue_licence(account, laptop, self.key, NOW, dict(HW_A, board_serial='Default string'))
+        fp = lic['payload']['fp']
+        self.assertEqual(set(fp), {'system_uuid', 'disk_serial', 'cpu_id', 'install_id'})      # junk board serial left out
+        text = str(lic)
+        for raw in ('AAAA-1111-UUID', 'DISK-SERIAL-77', 'BFEBFBFF000906EA', 'install-aaaaaaaaaaaaaaaa'):
+            self.assertNotIn(raw, text)
+        other = v2.fingerprint_digests('lap_other', HW_A)
+        self.assertNotEqual(other['cpu_id'], fp['cpu_id'])                               # tied to this laptop id
+        self.assertEqual(v2.fingerprint_digests(laptop['_id'], HW_A)['cpu_id'], fp['cpu_id'])
+        self.assertIsNotNone(v2.verify_licence(lic, self.key.public_key(), NOW, laptop['_id']))
+        self.assertNotIn('fp', v2.issue_licence(account, laptop, self.key, NOW)['payload'])    # optional
+
+    def test_sign_in_and_refresh_licences_include_the_digests(self):
+        self.paid_account()
+        _a, laptop, lic = v2.sign_in(self.db, 'ada@example.com', '48213', HW_A, self.key, NOW)
+        self.assertIn('cpu_id', lic['payload']['fp'])
+        _a, _l, fresh = v2.refresh_licence(self.db, lic, HW_A, self.key, NOW)
+        self.assertEqual(fresh['payload']['fp'], lic['payload']['fp'])
+
     def test_licence_made_for_another_purpose_is_refused(self):
         account = self.paid_account()
         laptop, _ = v2.activate_laptop(self.db, account, HW_A, NOW)

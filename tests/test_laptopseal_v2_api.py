@@ -100,6 +100,21 @@ class SignupAndPaymentTests(ApiBase):
         self.assertTrue(done['account']['auto_renew'])
         self.assertEqual(done['account']['card_last4'], '4081')
 
+    def test_the_status_route_tells_the_desktop_app_the_plan_is_open(self):
+        response = self.client.get('/api/v2/status')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['price_naira'], 2000)
+        with mock.patch.dict(os.environ, {'LAPTOPSEAL_LICENSING_MODE': 'legacy'}):
+            self.assertEqual(self.client.get('/api/v2/status').status_code, 404)
+
+    def test_every_licence_handed_out_carries_hardware_digests(self):
+        started, done = self.signup_and_pay()
+        self.assertIn('fp', done['licence']['payload'])
+        second = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2})[1]
+        self.assertIn('fp', second['licence']['payload'])
+        refreshed = self.post('licence/refresh', {'licence': done['licence'], 'components': HW})[1]
+        self.assertEqual(refreshed['licence']['payload']['fp'], done['licence']['payload']['fp'])
+
     def test_polling_again_after_payment_is_safe_and_does_not_pay_twice_or_alert_twice(self):
         started, done = self.signup_and_pay()
         again = self.post('payment/status', {'reference': started['reference'], 'poll_secret': started['poll_secret'],

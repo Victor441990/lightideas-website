@@ -118,6 +118,11 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
                 'auto_renew_note': 'Your card will be charged again every 30 days until you turn this off in My Account.'
                 if channel == 'card' else 'Bank transfer does not renew by itself. We will remind you before it ends.'}
 
+    @blueprint.route('/status')
+    def status():
+        """Lets the desktop app ask "is the new plan open for business?" (404 while the old system is in charge)."""
+        return jsonify({'success': True, 'plan': 'flat', 'price_naira': v2.PRICE_KOBO // 100, 'days': 30, 'max_laptops': v2.MAX_LAPTOPS})
+
     @blueprint.route('/signup/start', methods=['POST'])
     def signup_start():
         limit('signup', 10)
@@ -157,7 +162,7 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
         laptop, _new = v2.activate_laptop(db(), account, data.get('components'), now, data.get('label'),
                                           data.get('app_version'), notify_new_laptop)
         account = db().lv2_accounts.find_one({'_id': account['_id']})
-        answer = licence_payload(account, laptop, v2.issue_licence(account, laptop, load_key(), now))
+        answer = licence_payload(account, laptop, v2.issue_licence(account, laptop, load_key(), now, data.get('components')))
         answer['state'] = 'paid'
         return jsonify(answer)
 
