@@ -80,7 +80,7 @@ def _account_row(db, account, now, renewals):
         'status': account.get('status'), 'plan_state': state, 'plan_ends': _iso(end),
         'days_left': max(0, (end - now).days) if end and end > now else 0,
         'auto_renew': bool(account.get('auto_renew')), 'card_last4': (account.get('card') or {}).get('last4'),
-        'laptops_used': account.get('laptop_count', 0), 'payments': len(payments),
+        'laptops_used': v2.places_summary(db, account['_id'], now)['places_used'], 'payments': len(payments),
         'last_payment': _iso(max((p['paid_at'] for p in payments), default=None)),
         'created': _iso(account.get('created_at')), 'flags': v2.account_flags(db, account, now),
         'renewal': renewals.get(account['_id']), 'renewal_failed': bool(account.get('renewal_failed_at')),

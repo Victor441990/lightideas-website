@@ -19,7 +19,11 @@ from pymongo.errors import DuplicateKeyError
 PRICE_KOBO = 200000
 PERIOD = dt.timedelta(days=30)
 CARD_RETRY_MARGIN = dt.timedelta(hours=24)
-MAX_LAPTOPS = 50
+MAX_LAPTOPS = 50                            # new-laptop places that come with EACH payment
+# Victor's rule: a laptop works only until the end of the payment it was activated under. With this False, a laptop whose
+# payment has ended stays locked until someone signs in again in the app (that costs no place). Set it True to move such laptops
+# to a newer open payment automatically in the background, so card auto-renewals carry on without anyone signing in again.
+ROLL_LAPTOPS_OVER_AUTOMATICALLY = False
 FLAG_NEW_LAPTOPS_7D = 10
 FLAG_TOTAL_LAPTOPS = 40
 PURPOSE = 'lv2-licence'
@@ -324,7 +328,8 @@ def record_payment(db, account, tx, source, now):
         db.lv2_payments.insert_one({
             'reference': reference, 'account_id': account['_id'], 'amount': tx['amount'], 'currency': 'NGN',
             'channel': tx.get('channel'), 'paid_at': paid_at, 'period_start': paid_at,
-            'period_end': paid_at + PERIOD, 'status': 'paid', 'source': source, 'recorded_at': now})
+            'period_end': paid_at + PERIOD, 'status': 'paid', 'source': source, 'recorded_at': now,
+            'places': MAX_LAPTOPS, 'places_used': 0})
         new = True
     except DuplicateKeyError:
         new = False
@@ -365,8 +370,30 @@ def reverse_payment(db, reference, now, reason='refund'):
     if payment is None:
         return None
     db.lv2_accounts.update_one({'_id': payment['account_id']}, {'$set': {'access_until': access_until(db, payment['account_id'])}})
+    # Everything tied to this payment stops: its unused places close (it no longer counts as an open block) and every laptop that
+    # used one of its places is locked. A locked laptop notices the next time it connects, or when its current licence runs out.
+    locked = db.lv2_laptops.update_many(
+        {'account_id': payment['account_id'], 'block': payment['reference']},
+        {'$set': {'locked_at': now, 'locked_reason': 'payment_reversed', 'locked_block': payment['reference']}})
     db.lv2_audit.insert_one({'at': now, 'account_id': payment['account_id'], 'event': 'payment_reversed', 'reference': reference,
-                             'reason': reason})
+                             'reason': reason, 'laptops_locked': locked.modified_count})
+    return db.lv2_accounts.find_one({'_id': payment['account_id']})
+
+
+def unreverse_payment(db, reference, now):
+    """The payment counts again (for example a dispute was decided in the business's favour): its unused places reopen and the
+    laptops locked because of it are unlocked. Returns the account, or None if there is no reversed payment with that reference."""
+    payment = db.lv2_payments.find_one_and_update(
+        {'reference': str(reference or ''), 'status': 'reversed'},
+        {'$set': {'status': 'paid'}, '$unset': {'reversed_at': '', 'reversal_reason': ''}})
+    if payment is None:
+        return None
+    db.lv2_accounts.update_one({'_id': payment['account_id']}, {'$set': {'access_until': access_until(db, payment['account_id'])}})
+    unlocked = db.lv2_laptops.update_many(
+        {'account_id': payment['account_id'], 'locked_block': payment['reference'], 'locked_reason': 'payment_reversed'},
+        {'$unset': {'locked_at': '', 'locked_reason': '', 'locked_block': ''}})
+    db.lv2_audit.insert_one({'at': now, 'account_id': payment['account_id'], 'event': 'payment_restored', 'reference': reference,
+                             'laptops_unlocked': unlocked.modified_count})
     return db.lv2_accounts.find_one({'_id': payment['account_id']})
 
 
@@ -434,9 +461,87 @@ def find_laptop(db, account_id, parts, install_hash):
     return None
 
 
+# Every payment is its own "block": 50 places for NEW laptops, and 30 days. Blocks run side by side. A laptop is tied to the
+# block whose place it used, and works only until that block's 30 days end (unless it is moved to a newer block, see below).
+def open_blocks(db, account_id, now):
+    """Paid, not reversed, not yet ended. Soonest-ending first."""
+    blocks = [p for p in db.lv2_payments.find({'account_id': account_id, 'status': 'paid'}) if p['period_end'] > now]
+    return sorted(blocks, key=lambda p: p['period_end'])
+
+
+def block_places_left(block):
+    return max(0, block.get('places', MAX_LAPTOPS) - block.get('places_used', 0))
+
+
+def places_summary(db, account_id, now):
+    blocks = open_blocks(db, account_id, now)
+    rows = [{'reference': b['reference'], 'ends': b['period_end'], 'places': b.get('places', MAX_LAPTOPS),
+             'used': b.get('places_used', 0), 'left': block_places_left(b)} for b in blocks]
+    return {'blocks': rows, 'places_total': sum(r['places'] for r in rows), 'places_used': sum(r['used'] for r in rows),
+            'places_left': sum(r['left'] for r in rows)}
+
+
+def _draw_place(db, account_id, now):
+    """Takes one new-laptop place from the open block that ends soonest. One atomic step per block, so two laptops
+    activating at the same moment can never both take the last place. Returns the block's reference, or None."""
+    for block in open_blocks(db, account_id, now):
+        taken = db.lv2_payments.find_one_and_update(
+            {'_id': block['_id'], 'status': 'paid', 'period_end': {'$gt': now},
+             '$or': [{'places_used': {'$exists': False}}, {'places_used': {'$lt': block.get('places', MAX_LAPTOPS)}}]},
+            {'$inc': {'places_used': 1}})
+        if taken is not None:
+            return block['reference']
+    return None
+
+
+def _margin_end(account, block):
+    card = account.get('card') or {}
+    if account.get('auto_renew') and card.get('reusable'):
+        return block['period_end'] + CARD_RETRY_MARGIN
+    return block['period_end']
+
+
+def laptop_licence_end(db, account, laptop):
+    """When THIS laptop stops working: the end of the payment it is tied to (plus the card retry margin). None if that payment
+    no longer counts (reversed). Laptops with no payment tie at all (old records) follow the account's overall end."""
+    if 'block' not in laptop:
+        return licence_end(account)
+    block = db.lv2_payments.find_one({'reference': laptop['block']}) if laptop.get('block') else None
+    if block is None or block.get('status') != 'paid':
+        return None
+    return _margin_end(account, block)
+
+
+def laptop_plan_end(db, account, laptop):
+    """The date the customer paid up to for THIS laptop (what screens show). The licence itself can run a day longer on card accounts."""
+    if 'block' not in laptop:
+        return account.get('access_until')
+    block = db.lv2_payments.find_one({'reference': laptop['block']}) if laptop.get('block') else None
+    return block['period_end'] if block and block.get('status') == 'paid' else None
+
+
+def retie_laptop(db, account_id, laptop, now):
+    """Moves a laptop the account has used before to the open block that lasts longest. It costs no place: the laptop was
+    already counted when it first drew one."""
+    blocks = open_blocks(db, account_id, now)
+    if not blocks:
+        return laptop
+    db.lv2_laptops.update_one({'_id': laptop['_id']}, {'$set': {'block': blocks[-1]['reference']}})
+    db.lv2_audit.insert_one({'at': now, 'account_id': account_id, 'event': 'laptop_moved_to_payment', 'laptop_id': laptop['_id'],
+                             'reference': blocks[-1]['reference']})
+    return db.lv2_laptops.find_one({'_id': laptop['_id']})
+
+
+def _locked_error():
+    return V2Error('This laptop is locked because a payment it was activated with was reversed. Please contact support.',
+                   403, 'laptop_locked')
+
+
 def activate_laptop(db, account, raw_components, now, label=None, app_version=None, notify=None):
-    """Registers a laptop on the account. The 50-laptop limit counts EVERY laptop ever activated on the account,
-    for life: removing a laptop stops it working but never gives its place back. Enforced atomically."""
+    """Registers a laptop on the account (an explicit sign-in or a payment, never a background refresh).
+
+    A laptop this account has used before is always recognised and costs no place, even if it was removed and restored. Only a
+    genuinely new laptop takes one of the 50 places of an open payment block (the block that ends soonest first)."""
     parts, install_hash = normalise_components(raw_components)
     existing = find_laptop(db, account['_id'], parts, install_hash)
     if existing and existing.get('removed_at'):
@@ -444,27 +549,35 @@ def activate_laptop(db, account, raw_components, now, label=None, app_version=No
         # removed laptop back in. Only the owner can bring it back (restore_laptop), and that costs no new place.
         raise V2Error('This laptop was removed from the account. The account owner can restore it from My Account on another laptop.',
                       403, 'laptop_removed')
+    if existing and existing.get('locked_at'):
+        raise _locked_error()
     if existing:
         db.lv2_laptops.update_one({'_id': existing['_id']}, {'$set': {
             'last_seen': now, 'app_version': app_version or existing.get('app_version'),
             'components': dict(existing.get('components', {}), **parts), 'install': install_hash or existing.get('install')}})
-        return db.lv2_laptops.find_one({'_id': existing['_id']}), False
-    slot = db.lv2_accounts.find_one_and_update(
-        {'_id': account['_id'], 'laptop_count': {'$lt': MAX_LAPTOPS}}, {'$inc': {'laptop_count': 1}})
-    if slot is None:
-        raise V2Error('This account has already used all %d of its laptop places. Removing a laptop does not give a place back.' % MAX_LAPTOPS,
+        existing = db.lv2_laptops.find_one({'_id': existing['_id']})
+        if 'block' in existing:
+            end = laptop_licence_end(db, account, existing)
+            if end is None or end <= now:                           # its payment has ended: free move to a newer one
+                existing = retie_laptop(db, account['_id'], existing, now)
+        return existing, False
+    block_reference = _draw_place(db, account['_id'], now)
+    if block_reference is None:
+        raise V2Error('This account has used all its new-laptop places for now. Each payment opens 50 new places for 30 days, so '
+                      'pay again to open more. Laptops this account has used before are always recognised and cost no place.',
                       409, 'laptop_limit')
     try:
         laptop_id = 'lap_' + secrets.token_hex(10)
         db.lv2_laptops.insert_one({'_id': laptop_id, 'account_id': account['_id'], 'components': parts,
                                    'install': install_hash, 'weak': len(parts) < MIN_COMPONENT_MATCHES,
                                    'label': (label or '')[:60], 'first_seen': now, 'last_seen': now,
-                                   'removed_at': None, 'app_version': app_version})
+                                   'removed_at': None, 'app_version': app_version, 'block': block_reference})
         created = True
     except Exception:
-        db.lv2_accounts.update_one({'_id': account['_id']}, {'$inc': {'laptop_count': -1}})
+        db.lv2_payments.update_one({'reference': block_reference}, {'$inc': {'places_used': -1}})
         raise
-    db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'laptop_activated', 'laptop_id': laptop_id})
+    db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'laptop_activated', 'laptop_id': laptop_id,
+                             'reference': block_reference})
     if notify:
         try:
             notify(account, db.lv2_laptops.find_one({'_id': laptop_id}), now)
@@ -473,8 +586,20 @@ def activate_laptop(db, account, raw_components, now, label=None, app_version=No
     return db.lv2_laptops.find_one({'_id': laptop_id}), created
 
 
+def clear_laptop_lock(db, laptop_id, now):
+    """Owner of the business (admin) lets a locked laptop work again. It is moved to a payment that still counts when it next
+    signs in, and costs no place."""
+    laptop = db.lv2_laptops.find_one_and_update(
+        {'_id': laptop_id, 'locked_at': {'$ne': None, '$exists': True}},
+        {'$set': {'block': None}, '$unset': {'locked_at': '', 'locked_reason': '', 'locked_block': ''}})
+    if laptop is None:
+        raise V2Error('That laptop is not locked.', 404)
+    db.lv2_audit.insert_one({'at': now, 'account_id': laptop['account_id'], 'event': 'laptop_lock_cleared', 'laptop_id': laptop_id})
+    return laptop
+
+
 def remove_laptop(db, account_id, laptop_id, now):
-    """Stops a laptop working. It does NOT change the account's lifetime laptop count."""
+    """Stops a laptop working. It does not give its place back, and the laptop is still remembered as one the account has used."""
     laptop = db.lv2_laptops.find_one_and_update(
         {'_id': laptop_id, 'account_id': account_id, 'removed_at': None}, {'$set': {'removed_at': now}})
     if laptop is None:
@@ -483,7 +608,7 @@ def remove_laptop(db, account_id, laptop_id, now):
 
 
 def restore_laptop(db, account_id, laptop_id, now):
-    """Owner undoes a removal (for example the wrong laptop was removed). Costs no new place: it was always counted."""
+    """Owner undoes a removal (for example the wrong laptop was removed). Costs no new place: the laptop is already known."""
     laptop = db.lv2_laptops.find_one_and_update(
         {'_id': laptop_id, 'account_id': account_id, 'removed_at': {'$ne': None}}, {'$set': {'removed_at': None, 'restored_at': now}})
     if laptop is None:
@@ -506,8 +631,9 @@ def account_flags(db, account, now):
     flags = []
     if new_week > FLAG_NEW_LAPTOPS_7D:
         flags.append('%d new laptops in 7 days' % new_week)
-    if len(everything) >= FLAG_TOTAL_LAPTOPS:
-        flags.append('%d laptops used in total' % len(everything))
+    used = places_summary(db, account['_id'], now)['places_used']
+    if used >= FLAG_TOTAL_LAPTOPS:
+        flags.append('%d new-laptop places used in current payments' % used)
     return flags
 
 
@@ -532,8 +658,9 @@ def fingerprint_digests(laptop_id, raw_components):
     return digests
 
 
-def issue_licence(account, laptop, private_key, now, raw_components=None):
-    end = licence_end(account)
+def issue_licence(account, laptop, private_key, now, raw_components=None, end=None, plan_until=None):
+    end = end or licence_end(account)
+    plan_until = plan_until or account.get('access_until')
     if account.get('status') != 'active' or end is None or end <= now:
         raise V2Error('Your plan has ended. Please renew to keep using LaptopSeal.', 402, 'expired',
                       {'access_until': iso(account.get('access_until'))})
@@ -541,10 +668,22 @@ def issue_licence(account, laptop, private_key, now, raw_components=None):
                'issued_at': iso(now), 'valid_until': iso(end),
                # What the customer paid for. valid_until can run up to 24 hours longer (the card retry margin),
                # so the app shows plan_until to people and uses valid_until only to decide when to lock.
-               'plan_until': iso(account.get('access_until'))}
+               'plan_until': iso(plan_until)}
     if raw_components is not None:
         payload['fp'] = fingerprint_digests(laptop['_id'], raw_components)
     return {'payload': payload, 'signature': base64.urlsafe_b64encode(private_key.sign(_encode(payload))).decode('ascii')}
+
+
+def licence_for(db, account, laptop, private_key, now, raw_components=None):
+    """The signed licence for ONE laptop. It lasts until the end of the payment this laptop is tied to."""
+    if 'block' not in laptop:
+        return issue_licence(account, laptop, private_key, now, raw_components)
+    end = laptop_licence_end(db, account, laptop)
+    if end is None or end <= now:
+        raise V2Error("This laptop's payment period has ended. Open LaptopSeal and sign in again to keep using it.", 402, 'block_ended',
+                      {'access_until': iso(account.get('access_until'))})
+    block = db.lv2_payments.find_one({'reference': laptop['block']})
+    return issue_licence(account, laptop, private_key, now, raw_components, end=end, plan_until=block['period_end'])
 
 
 def verify_licence(licence, public_key, now, laptop_id=None):
@@ -572,6 +711,9 @@ def licence_session(db, licence, public_key, now, ignore_expiry=False):
     laptop = db.lv2_laptops.find_one({'_id': payload['laptop_id'], 'account_id': payload['account_id']})
     if not account or not laptop or laptop.get('removed_at'):
         raise V2Error('This laptop is no longer on the account. Please sign in again.', 401, 'removed')
+    if laptop.get('locked_at'):
+        raise V2Error('This laptop is locked because a payment it was activated with was reversed. Please contact support.',
+                      401, 'laptop_locked')
     return account, laptop
 
 
@@ -591,7 +733,7 @@ def sign_in(db, identifier, pin, raw_components, private_key, now, notify=None, 
         raise V2Error('Your plan has ended. Please renew to keep using LaptopSeal.', 402, 'expired',
                       {'access_until': iso(account.get('access_until'))})
     laptop, _new = activate_laptop(db, account, raw_components, now, label, app_version, notify)
-    return account, laptop, issue_licence(account, laptop, private_key, now, raw_components)
+    return account, laptop, licence_for(db, account, laptop, private_key, now, raw_components)
 
 
 def refresh_licence(db, licence, raw_components, private_key, now, app_version=None):
@@ -601,7 +743,11 @@ def refresh_licence(db, licence, raw_components, private_key, now, app_version=N
     if not _same_laptop(laptop, parts, install_hash):
         raise V2Error('This licence belongs to a different laptop.', 401, 'wrong_laptop')
     db.lv2_laptops.update_one({'_id': laptop['_id']}, {'$set': {'last_seen': now, 'app_version': app_version or laptop.get('app_version')}})
-    return account, laptop, issue_licence(account, laptop, private_key, now, raw_components)
+    if ROLL_LAPTOPS_OVER_AUTOMATICALLY and 'block' in laptop:
+        end = laptop_licence_end(db, account, laptop)
+        if end is None or end <= now:
+            laptop = retie_laptop(db, account['_id'], laptop, now)
+    return account, laptop, licence_for(db, account, laptop, private_key, now, raw_components)
 
 
 # ------------------------------------------------------------------ pin management

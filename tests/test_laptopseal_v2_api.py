@@ -321,9 +321,18 @@ class SignInTests(ApiBase):
             self.assertEqual(self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': hw})[0], 200)
         status, answer = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2})
         self.assertEqual((status, answer['code']), (409, 'laptop_limit'))
-        self.assertIn('does not give a place back', answer['error'])
+        self.assertIn('pay again', answer['error'])
 
-    def test_removing_laptops_never_makes_room_and_the_account_screen_shows_the_lifetime_count(self):
+    def test_the_account_screen_shows_places_left_and_each_laptops_own_end_date(self):
+        started, done = self.signup_and_pay()
+        view = self.post('account', {'licence': done['licence']})[1]
+        self.assertEqual((view['laptops_used'], view['places_left'], view['places_total']), (1, 49, 50))
+        self.assertEqual(len(view['blocks']), 1)
+        self.assertEqual(view['blocks'][0]['places_left'], 49)
+        self.assertEqual(view['laptops'][0]['works_until'], view['blocks'][0]['ends'])
+        self.assertFalse(view['laptops'][0]['locked'])
+
+    def test_removing_laptops_never_makes_room_and_the_account_screen_shows_the_places_used(self):
         started, done = self.signup_and_pay()
         ids = []
         for number in range(49):

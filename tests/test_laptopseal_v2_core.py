@@ -329,17 +329,22 @@ class LicenceTests(Base):
         with self.assertRaises(v2.V2Error):
             v2.issue_licence(pending, laptop, self.key, NOW)
 
-    def test_refresh_works_even_after_the_old_licence_ran_out_and_the_plan_was_renewed(self):
+    def test_after_a_laptops_payment_ends_a_renewal_revives_it_only_when_someone_signs_in_again_and_it_costs_no_place(self):
         account = self.paid_account(channel='bank_transfer', reusable=False)
         laptop, _ = v2.activate_laptop(self.db, account, HW_A, NOW)
-        old = v2.issue_licence(account, laptop, self.key, NOW)
+        old = v2.licence_for(self.db, account, laptop, self.key, NOW, HW_A)
         day31 = NOW + dt.timedelta(days=31)
         with self.assertRaises(v2.V2Error):
             v2.refresh_licence(self.db, old, HW_A, self.key, day31)                  # nothing renewed yet
         v2.record_payment(self.db, account, tx('renewal', account, day31, channel='bank_transfer', reusable=False),
                           'renewal', day31)
-        _acc, _lap, fresh = v2.refresh_licence(self.db, old, HW_A, self.key, day31)
+        with self.assertRaises(v2.V2Error) as caught:                                # the laptop's own payment is over
+            v2.refresh_licence(self.db, old, HW_A, self.key, day31)
+        self.assertEqual((caught.exception.status, caught.exception.code), (402, 'block_ended'))
+        _acc, same, fresh = v2.sign_in(self.db, 'ada@example.com', '48213', HW_A, self.key, day31)
+        self.assertEqual(same['_id'], laptop['_id'])
         self.assertEqual(fresh['payload']['valid_until'], v2.iso(day31 + dt.timedelta(days=30)))
+        self.assertEqual(v2.places_summary(self.db, account['_id'], day31)['places_used'], 0)
 
     def test_refresh_refuses_other_laptops_and_removed_laptops(self):
         account = self.paid_account()
@@ -502,6 +507,192 @@ class ResetFloodingTests(Base):
         self.assertEqual((answer_throttled, answer_unknown), (None, None))
 
 
+class PaymentBlockTests(Base):
+    """Every payment is its own block: 50 places for NEW laptops and 30 days. A laptop works until ITS payment's 30 days end."""
+
+    def setUp(self):
+        super().setUp()
+        self.account = self.paid_account()
+        self.ref1 = 'ref-' + self.account['_id']
+
+    def hw(self, n):
+        return {'system_uuid': 'UUID-%04d' % n, 'board_serial': 'BOARD-%04d' % n, 'disk_serial': 'DISK-%04d' % n, 'cpu_id': 'CPU-%04d' % n}
+
+    def fill(self, start, stop, when=NOW):
+        return [v2.activate_laptop(self.db, self.account, self.hw(n), when)[0]['_id'] for n in range(start, stop)]
+
+    def pay(self, reference, when, **kwargs):
+        v2.record_payment(self.db, self.account, tx(reference, self.account, when, **kwargs), 'renewal', when)
+
+    def block(self, reference):
+        return self.db.lv2_payments.find_one({'reference': reference})
+
+    def test_every_payment_carries_50_places_and_30_days_of_its_own(self):
+        block = self.block(self.ref1)
+        self.assertEqual((block['places'], block['places_used']), (50, 0))
+        self.assertEqual(block['period_end'], NOW + dt.timedelta(days=30))
+        self.pay('ref-two', NOW + dt.timedelta(days=10))
+        second = self.block('ref-two')
+        self.assertEqual((second['places'], second['places_used'], second['period_end']), (50, 0, NOW + dt.timedelta(days=40)))
+        self.pay('ref-two', NOW + dt.timedelta(days=10))                                   # the same payment repeated adds nothing
+        self.assertEqual(self.db.lv2_payments.count_documents({'account_id': self.account['_id']}), 2)
+
+    def test_blocks_stack_and_new_laptops_use_the_block_that_ends_soonest(self):
+        self.fill(0, 40)
+        later = NOW + dt.timedelta(days=10)
+        self.pay('ref-two', later)
+        places = v2.places_summary(self.db, self.account['_id'], later)
+        self.assertEqual([b['left'] for b in places['blocks']], [10, 50])                    # 10 + 50 open at once
+        self.assertEqual(places['places_left'], 60)
+        self.fill(40, 100, later)                                                            # 60 more new laptops fit
+        self.assertEqual((self.block(self.ref1)['places_used'], self.block('ref-two')['places_used']), (50, 50))
+        with self.assertRaises(v2.V2Error) as caught:                                         # the 101st does not
+            v2.activate_laptop(self.db, self.account, self.hw(100), later)
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, 'laptop_limit'))
+        self.assertIn('pay again', caught.exception.message)
+        self.assertEqual(self.db.lv2_laptops.count_documents({}), 100)
+
+    def test_a_place_is_given_back_if_saving_the_new_laptop_fails(self):
+        import mongomock.collection as mc
+        real = mc.Collection.insert_one
+
+        def failing(collection, document, *args, **kwargs):
+            if collection.name == 'lv2_laptops':
+                raise RuntimeError('database hiccup')
+            return real(collection, document, *args, **kwargs)
+        with mock.patch.object(mc.Collection, 'insert_one', failing):
+            with self.assertRaises(RuntimeError):
+                v2.activate_laptop(self.db, self.account, HW_A, NOW)
+        self.assertEqual(self.block(self.ref1)['places_used'], 0)
+
+    def test_only_the_last_place_of_a_block_can_be_taken_once(self):
+        self.fill(0, 49)
+        v2.activate_laptop(self.db, self.account, self.hw(49), NOW)
+        with self.assertRaises(v2.V2Error):
+            v2.activate_laptop(self.db, self.account, self.hw(50), NOW)
+        self.assertEqual(self.block(self.ref1)['places_used'], 50)
+
+    def test_unused_places_vanish_when_their_block_ends(self):
+        self.fill(0, 5)
+        self.pay('ref-two', NOW + dt.timedelta(days=25))
+        day32 = NOW + dt.timedelta(days=32)
+        places = v2.places_summary(self.db, self.account['_id'], day32)
+        self.assertEqual((len(places['blocks']), places['places_left']), (1, 50))             # the first block's 45 are gone
+        self.assertEqual(self.block(self.ref1)['places_used'], 5)
+
+    def test_a_laptop_the_account_has_used_before_never_costs_a_place_again(self):
+        first, _ = v2.activate_laptop(self.db, self.account, HW_A, NOW)
+        v2.remove_laptop(self.db, self.account['_id'], first['_id'], NOW)
+        v2.restore_laptop(self.db, self.account['_id'], first['_id'], NOW)
+        self.assertEqual(self.block(self.ref1)['places_used'], 1)                              # removing and restoring cost nothing
+        self.pay('ref-two', NOW + dt.timedelta(days=25))
+        day32 = NOW + dt.timedelta(days=32)
+        _acct, again, _lic = v2.sign_in(self.db, 'ada@example.com', '48213', HW_A, self.key, day32)
+        self.assertEqual(again['_id'], first['_id'])
+        self.assertEqual(again['block'], 'ref-two')                                            # moved to the payment that is still running
+        self.assertEqual((self.block('ref-two')['places_used'], self.block(self.ref1)['places_used']), (0, 1))
+
+    def test_a_laptop_works_only_until_the_end_of_its_own_payment(self):
+        account = self.paid_account('bola@example.com', '08099999999', channel='bank_transfer', reusable=False)
+        old, _ = v2.activate_laptop(self.db, account, HW_A, NOW)
+        later = NOW + dt.timedelta(days=10)
+        v2.record_payment(self.db, account, tx('bola-two', account, later, channel='bank_transfer', reusable=False), 'renewal', later)
+        v2.activate_laptop(self.db, account, HW_B, later)                                      # block 1 has places left, so this one uses it too
+        account = self.db.lv2_accounts.find_one({'_id': account['_id']})
+        both = {d['label'] or d['_id']: d for d in self.db.lv2_laptops.find({'account_id': account['_id']})}
+        ends = sorted(v2.laptop_licence_end(self.db, account, d) for d in both.values())
+        self.assertEqual(ends, [NOW + dt.timedelta(days=30)] * 2)
+        # fill block 1 so the next laptop has to use block 2, which runs 10 days longer
+        for n in range(48):
+            v2.activate_laptop(self.db, account, self.hw(n), later)
+        newer, _ = v2.activate_laptop(self.db, account, self.hw(900), later)
+        self.assertEqual(newer['block'], 'bola-two')
+        licence = v2.licence_for(self.db, account, newer, self.key, later, self.hw(900))
+        self.assertEqual(licence['payload']['valid_until'], v2.iso(later + dt.timedelta(days=30)))
+        older = self.db.lv2_laptops.find_one({'_id': old['_id']})
+        licence = v2.licence_for(self.db, account, older, self.key, later, HW_A)
+        self.assertEqual(licence['payload']['valid_until'], v2.iso(NOW + dt.timedelta(days=30)))     # NOT extended by the newer payment
+        self.assertEqual(licence['payload']['plan_until'], v2.iso(NOW + dt.timedelta(days=30)))
+        after = NOW + dt.timedelta(days=31)
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.licence_for(self.db, account, older, self.key, after, HW_A)
+        self.assertEqual((caught.exception.status, caught.exception.code), (402, 'block_ended'))
+        v2.licence_for(self.db, account, self.db.lv2_laptops.find_one({'_id': newer['_id']}), self.key, after, self.hw(900))   # the newer one still works
+
+    def test_a_background_refresh_does_not_move_a_laptop_to_a_newer_payment_unless_that_is_switched_on(self):
+        first, _ = v2.activate_laptop(self.db, self.account, HW_A, NOW)
+        lic = v2.licence_for(self.db, self.account, first, self.key, NOW, HW_A)
+        self.pay('ref-two', NOW + dt.timedelta(days=25))
+        day32 = NOW + dt.timedelta(days=32)
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.refresh_licence(self.db, lic, HW_A, self.key, day32)
+        self.assertEqual((caught.exception.status, caught.exception.code), (402, 'block_ended'))
+        with mock.patch.object(v2, 'ROLL_LAPTOPS_OVER_AUTOMATICALLY', True):
+            _acc, laptop, fresh = v2.refresh_licence(self.db, lic, HW_A, self.key, day32)
+        self.assertEqual(laptop['block'], 'ref-two')
+        self.assertEqual(fresh['payload']['plan_until'], v2.iso(NOW + dt.timedelta(days=55)))
+        self.assertEqual(self.block('ref-two')['places_used'], 0)
+
+    def test_reversing_a_payment_locks_everything_tied_to_it_and_closes_its_unused_places(self):
+        first_ids = self.fill(0, 50)                                                           # fills block 1 completely
+        second_at = NOW + dt.timedelta(days=5)
+        self.pay('ref-two', second_at)
+        second_ids = self.fill(50, 52, second_at)                                              # these two use block 2
+        lic = v2.licence_for(self.db, self.account, self.db.lv2_laptops.find_one({'_id': first_ids[0]}), self.key, second_at, self.hw(0))
+        account = v2.reverse_payment(self.db, self.ref1, second_at, 'chargeback')
+        self.assertIsNotNone(account)
+        locked = {d['_id'] for d in self.db.lv2_laptops.find({'locked_at': {'$ne': None}})}
+        self.assertEqual(locked, set(first_ids))                                               # only the ones tied to block 1
+        self.assertEqual(self.db.lv2_audit.find_one({'event': 'payment_reversed'})['laptops_locked'], 50)
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.sign_in(self.db, 'ada@example.com', '48213', self.hw(0), self.key, second_at)
+        self.assertEqual((caught.exception.status, caught.exception.code), (403, 'laptop_locked'))
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.refresh_licence(self.db, lic, self.hw(0), self.key, second_at)
+        self.assertEqual(caught.exception.code, 'laptop_locked')
+        v2.sign_in(self.db, 'ada@example.com', '48213', self.hw(50), self.key, second_at)      # the other block's laptops carry on
+        self.assertEqual(v2.places_summary(self.db, self.account['_id'], second_at)['places_left'], 48)
+        self.assertIsNone(v2.reverse_payment(self.db, self.ref1, second_at))                   # already reversed
+        v2.activate_laptop(self.db, self.account, self.hw(900), second_at)                     # new laptops draw only from the live block
+        self.assertEqual((self.block('ref-two')['places_used'], self.block(self.ref1)['places_used']), (3, 50))
+
+    def test_a_locked_laptop_comes_back_through_clear_lock_or_a_dispute_won(self):
+        ids = self.fill(0, 3)
+        second_at = NOW + dt.timedelta(days=5)
+        self.pay('ref-two', second_at)
+        v2.reverse_payment(self.db, self.ref1, second_at, 'dispute')
+        v2.clear_laptop_lock(self.db, ids[0], second_at)                                        # the admin clears one laptop
+        _a, laptop, _l = v2.sign_in(self.db, 'ada@example.com', '48213', self.hw(0), self.key, second_at)
+        self.assertEqual(laptop['block'], 'ref-two')                                            # moved to the payment that still counts
+        self.assertEqual(self.block('ref-two')['places_used'], 0)                              # and it cost no place
+        with self.assertRaises(v2.V2Error):
+            v2.sign_in(self.db, 'ada@example.com', '48213', self.hw(1), self.key, second_at)   # the others are still locked
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.clear_laptop_lock(self.db, ids[0], second_at)                                    # not locked any more
+        self.assertEqual(caught.exception.status, 404)
+        self.assertIsNotNone(v2.unreverse_payment(self.db, self.ref1, second_at))               # dispute decided in our favour
+        _a, laptop, _l = v2.sign_in(self.db, 'ada@example.com', '48213', self.hw(1), self.key, second_at)
+        self.assertEqual(laptop['block'], self.ref1)
+        self.assertEqual(self.db.lv2_laptops.count_documents({'locked_at': {'$ne': None, '$exists': True}}), 0)
+        self.assertEqual(self.block(self.ref1)['places_used'], 3)
+        self.assertEqual(self.block(self.ref1)['status'], 'paid')
+        self.assertIsNone(v2.unreverse_payment(self.db, self.ref1, second_at))                  # nothing left to undo
+        self.assertIsNone(v2.unreverse_payment(self.db, 'no-such-payment', second_at))
+
+    def test_with_every_payment_reversed_nobody_can_sign_in(self):
+        first, _ = v2.activate_laptop(self.db, self.account, HW_A, NOW)
+        v2.reverse_payment(self.db, self.ref1, NOW, 'refund')
+        with self.assertRaises(v2.V2Error) as caught:
+            v2.sign_in(self.db, 'ada@example.com', '48213', HW_B, self.key, NOW)
+        self.assertEqual(caught.exception.status, 402)
+        self.assertEqual(v2.places_summary(self.db, self.account['_id'], NOW)['places_left'], 0)
+
+    def test_the_dashboard_warning_counts_places_used_in_the_current_payments(self):
+        self.fill(0, 40)
+        flags = v2.account_flags(self.db, self.db.lv2_accounts.find_one({'_id': self.account['_id']}), NOW + dt.timedelta(days=8))
+        self.assertEqual(flags, ['40 new-laptop places used in current payments'])
+
+
 class LaptopTests(Base):
     def setUp(self):
         super().setUp()
@@ -517,7 +708,7 @@ class LaptopTests(Base):
         other, created = v2.activate_laptop(self.db, self.account, HW_B, NOW)
         self.assertTrue(created)
         self.assertNotEqual(other['_id'], first['_id'])
-        self.assertEqual(self.db.lv2_accounts.find_one({'_id': self.account['_id']})['laptop_count'], 2)
+        self.assertEqual(self.count(), 2)
 
     def test_only_one_matching_part_is_not_enough(self):
         first, _ = v2.activate_laptop(self.db, self.account, HW_A, NOW)
@@ -556,7 +747,7 @@ class LaptopTests(Base):
         return ids
 
     def count(self):
-        return self.db.lv2_accounts.find_one({'_id': self.account['_id']})['laptop_count']
+        return v2.places_summary(self.db, self.account['_id'], NOW)['places_used']
 
     def test_the_51st_laptop_is_refused(self):
         self.fill(v2.MAX_LAPTOPS)
@@ -567,7 +758,7 @@ class LaptopTests(Base):
         self.assertEqual(self.db.lv2_laptops.count_documents({}), 50)
         self.assertEqual(self.count(), 50)
 
-    def test_the_limit_is_for_life_removing_a_laptop_never_gives_its_place_back(self):
+    def test_removing_a_laptop_never_gives_its_place_back(self):
         ids = self.fill(v2.MAX_LAPTOPS)
         extra = {'system_uuid': 'UUID-X', 'board_serial': 'BOARD-X', 'disk_serial': 'DISK-X', 'cpu_id': 'CPU-X'}
         # remove laptops one after another, trying to slip a new one in each time: it must never work
@@ -675,11 +866,11 @@ class LaptopTests(Base):
                 'system_uuid': 'U-%04d' % number, 'board_serial': 'B-%04d' % number,
                 'disk_serial': 'D-%04d' % number, 'cpu_id': 'C-%04d' % number}, NOW)
         later = v2.account_flags(self.db, self.account, NOW + dt.timedelta(days=8))
-        self.assertEqual(later, ['40 laptops used in total'])
-        # removing laptops does not make the warnings go away: they count for life
+        self.assertEqual(later, ['40 new-laptop places used in current payments'])
+        # removing laptops does not make the warnings go away: their places stay used
         for laptop in v2.list_laptops(self.db, self.account['_id'])[:30]:
             v2.remove_laptop(self.db, self.account['_id'], laptop['_id'], NOW)
-        self.assertEqual(v2.account_flags(self.db, self.account, NOW + dt.timedelta(days=8)), ['40 laptops used in total'])
+        self.assertEqual(v2.account_flags(self.db, self.account, NOW + dt.timedelta(days=8)), ['40 new-laptop places used in current payments'])
 
 
 class UsageTests(Base):

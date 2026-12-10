@@ -116,9 +116,11 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
 
     def notify_new_laptop(account, laptop, now):
         label = html.escape(laptop.get('label') or 'a laptop')
-        text = ('A new laptop was activated on your LaptopSeal account.\n\nLaptop: %s\nTime: %s\nLaptop places used: %d of %d (this number never goes down, even if a laptop is removed)\n\n'
+        places = v2.places_summary(db(), account['_id'], now)
+        text = ('A new laptop was activated on your LaptopSeal account.\n\nLaptop: %s\nTime: %s\nNew-laptop places used in your current payments: %d of %d '
+                '(removing a laptop does not give its place back)\n\n'
                 'If this was not you, open My Account in LaptopSeal and remove the laptop, then change your 5-digit code.'
-                % (laptop.get('label') or 'a laptop', _lagos(now), account.get('laptop_count', 0) + 1, v2.MAX_LAPTOPS))
+                % (laptop.get('label') or 'a laptop', _lagos(now), places['places_used'], places['places_total']))
         send_email(account['email'], 'New laptop activated on your LaptopSeal account',
                    '<p>' + html.escape(text).replace('\n', '<br>') + '</p>', text)
 
@@ -186,7 +188,7 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
         laptop, _new = v2.activate_laptop(db(), account, data.get('components'), now, data.get('label'),
                                           data.get('app_version'), notify_new_laptop)
         account = db().lv2_accounts.find_one({'_id': account['_id']})
-        answer = licence_payload(account, laptop, v2.issue_licence(account, laptop, load_key(), now, data.get('components')))
+        answer = licence_payload(account, laptop, v2.licence_for(db(), account, laptop, load_key(), now, data.get('components')))
         answer['state'] = 'paid'
         return jsonify(answer)
 
@@ -293,15 +295,22 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
     def account_view():
         limit('account', 120)
         account, laptop = session_from_licence(body())
+        now = clock()
         def row(d):
+            ends = v2.laptop_plan_end(db(), account, d)
             return {'id': d['_id'], 'label': d.get('label') or 'Laptop', 'first_seen': v2.iso(d['first_seen']),
-                    'last_seen': v2.iso(d['last_seen']), 'this_laptop': d['_id'] == laptop['_id']}
+                    'last_seen': v2.iso(d['last_seen']), 'this_laptop': d['_id'] == laptop['_id'],
+                    'works_until': v2.iso(ends), 'locked': bool(d.get('locked_at'))}
         result = summary(account)
-        # laptops_used is a LIFETIME count: removing a laptop never gives a place back.
+        # Places belong to payments: each payment gives 50 new-laptop places for its own 30 days. Removing a laptop does not
+        # give its place back, and a laptop the account has used before never needs a new place.
+        places = v2.places_summary(db(), account['_id'], now)
         result.update({'success': True, 'email': account['email'],
                        'laptops': [row(d) for d in v2.list_laptops(db(), account['_id'])],
                        'removed_laptops': [row(d) for d in v2.list_removed_laptops(db(), account['_id'])],
-                       'laptops_used': account.get('laptop_count', 0)})
+                       'laptops_used': places['places_used'], 'places_left': places['places_left'],
+                       'places_total': places['places_total'],
+                       'blocks': [{'ends': v2.iso(b['ends']), 'places_left': b['left'], 'places': b['places']} for b in places['blocks']]})
         return jsonify(result)
 
     def pin_checked_session(data):
