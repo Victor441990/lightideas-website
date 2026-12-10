@@ -401,8 +401,11 @@ class RealSiteTests(unittest.TestCase):
     def test_the_new_page_is_honest_about_the_laptop_limit(self):
         with patch.dict(os.environ, {'LAPTOPSEAL_LICENSING_MODE': 'v2'}):
             html = self.client.get('/laptopseal').get_data(as_text=True)
-        self.assertIn('does not give its place back', html)
-        self.assertIn('50', html)
+        for present in ('50 places for new laptops', 'never takes a place again', 'never need a second account',
+                        'Unused places end when the 30 days', 'What if a payment is refunded?', 'they work again'):
+            self.assertIn(present, html, present)
+        for gone in ('for good', 'create another account', 'Up to 50 laptops'):
+            self.assertNotIn(gone, html, gone)
 
     def test_when_2_0_is_on_the_old_package_purchase_is_closed_but_everything_else_is_left_alone(self):
         with patch.dict(os.environ, {'LAPTOPSEAL_LICENSING_MODE': 'v2'}):
@@ -427,11 +430,13 @@ class RealSiteTests(unittest.TestCase):
         with patch.dict(os.environ, {'LAPTOPSEAL_LICENSING_MODE': 'v2'}):
             new = self.client.get('/terms').get_data(as_text=True)
         self.assertEqual(self.client.get('/terms').status_code, 200)
-        for present in ('₦2,000 for 30 days', 'Your Account and Your 5-Digit Code', 'lifetime limit', 'even if you later remove it',
+        for present in ('₦2,000 for 30 days', 'Your Account and Your 5-Digit Code', '50 places for new laptops', 'never takes a place',
+                        'Unused places do not carry over', 'your bank reverses it', 'never need a second account',
                         'Your Information and Usage Data', 'turn automatic renewal off', 'quiet check-in', 'computer’s name',
                         'We do not sell your information', 'ask us to correct or delete'):
             self.assertIn(present, new, present)
         for gone in ('Reseller', 'Single', 'license key', '8,000', '30,000', '60,000', 'DRAFT', 'Fair Use', 'suspend', 'change the price',
+                     'lifetime limit', 'for good', 'create another account', 'Paying twice does not', 'Limit of 50',
                      'AI service', 'do not share', 'draftbar'):
             self.assertNotIn(gone, new, gone)
         self.assertIn('/static/js/site-activity.js', new)
