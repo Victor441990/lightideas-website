@@ -73,6 +73,7 @@ def _revenue_totals(db, now):
 
 def _account_row(db, account, now, renewals):
     payments = [p for p in db.lv2_payments.find({'account_id': account['_id']}) if _paid(p)]
+    places = v2.places_summary(db, account['_id'], now)
     end = account.get('access_until')
     state = 'pending' if account.get('status') != 'active' else ('running' if end and end > now else 'ended')
     return {
@@ -80,7 +81,8 @@ def _account_row(db, account, now, renewals):
         'status': account.get('status'), 'plan_state': state, 'plan_ends': _iso(end),
         'days_left': max(0, (end - now).days) if end and end > now else 0,
         'auto_renew': bool(account.get('auto_renew')), 'card_last4': (account.get('card') or {}).get('last4'),
-        'laptops_used': v2.places_summary(db, account['_id'], now)['places_used'], 'payments': len(payments),
+        'laptops_used': places['places_used'], 'places_left': places['places_left'], 'places_total': places['places_total'],
+        'payments': len(payments),
         'last_payment': _iso(max((p['paid_at'] for p in payments), default=None)),
         'created': _iso(account.get('created_at')), 'flags': v2.account_flags(db, account, now),
         'renewal': renewals.get(account['_id']), 'renewal_failed': bool(account.get('renewal_failed_at')),
@@ -148,13 +150,17 @@ def account_detail(db, account_id, now):
     row = _account_row(db, account, now, renewals)
     payments = [{'reference': p['reference'], 'naira': _naira(p.get('amount')), 'channel': p.get('channel'), 'paid_at': _iso(p['paid_at']),
                  'period_end': _iso(p['period_end']), 'source': p.get('source'), 'status': p.get('status'),
-                 'reversal_reason': p.get('reversal_reason')}
+                 'reversal_reason': p.get('reversal_reason'), 'places': p.get('places', v2.MAX_LAPTOPS),
+                 'places_used': p.get('places_used', 0), 'open': p.get('status') == 'paid' and p['period_end'] > now,
+                 'laptops_tied': db.lv2_laptops.count_documents({'account_id': account['_id'], 'block': p['reference']})}
                 for p in sorted(db.lv2_payments.find({'account_id': account['_id']}), key=lambda p: p['paid_at'], reverse=True)]
     laptops = []
     for laptop in sorted(db.lv2_laptops.find({'account_id': account['_id']}), key=lambda d: d['first_seen']):
         events = list(db.lv2_usage.find({'laptop_id': laptop['_id']}))
         laptops.append({'id': laptop['_id'], 'label': laptop.get('label') or 'Laptop', 'first_seen': _iso(laptop['first_seen']),
                         'last_seen': _iso(laptop['last_seen']), 'removed': bool(laptop.get('removed_at')), 'weak': bool(laptop.get('weak')),
+                        'locked': bool(laptop.get('locked_at')), 'payment': laptop.get('block'),
+                        'works_until': _iso(v2.laptop_plan_end(db, account, laptop)),
                         'app_version': laptop.get('app_version'), 'usage_events': len(events),
                         'last_check': (max(events, key=lambda e: e['at'])['check'] if events else None),
                         'last_used': _iso(max((e['at'] for e in events), default=None))})
@@ -189,6 +195,19 @@ def reverse_payment_action(db, reference, reason, now):
     if account is None:
         raise v2.V2Error('That payment is not on the list, or was already reversed.', 404)
     return account
+
+
+def restore_payment_action(db, reference, now):
+    """Undoes a reversal (for example a dispute was decided in the business's favour): the payment counts again and the laptops
+    that were locked because of it work again."""
+    account = v2.unreverse_payment(db, reference, now)
+    if account is None:
+        raise v2.V2Error('That payment is not on the reversed list.', 404)
+    return account
+
+
+def unlock_laptop_action(db, laptop_id, now):
+    v2.clear_laptop_lock(db, str(laptop_id or ''), now)
 
 
 def clear_lock_action(db, account_id, now):
@@ -253,6 +272,30 @@ def register_v2_admin(app, get_db, reauth, now_fn=None, charging_on=lambda: Fals
             return jsonify({'success': False, 'error': error.message}), error.status
         return jsonify({'success': True, 'plan_ends': _iso(account.get('access_until'))})
 
+    def restore():
+        if not signed_in():
+            return refuse()
+        payload = request.get_json(silent=True) or {}
+        if not password_ok(payload):
+            return jsonify({'success': False, 'error': 'The administrator password was not correct.'}), 403
+        try:
+            account = restore_payment_action(get_db(), payload.get('reference'), clock())
+        except v2.V2Error as error:
+            return jsonify({'success': False, 'error': error.message}), error.status
+        return jsonify({'success': True, 'plan_ends': _iso(account.get('access_until'))})
+
+    def unlock_laptop():
+        if not signed_in():
+            return refuse()
+        payload = request.get_json(silent=True) or {}
+        if not password_ok(payload):
+            return jsonify({'success': False, 'error': 'The administrator password was not correct.'}), 403
+        try:
+            unlock_laptop_action(get_db(), payload.get('laptop_id'), clock())
+        except v2.V2Error as error:
+            return jsonify({'success': False, 'error': error.message}), error.status
+        return jsonify({'success': True})
+
     def clear_lock():
         if not signed_in():
             return refuse()
@@ -272,3 +315,5 @@ def register_v2_admin(app, get_db, reauth, now_fn=None, charging_on=lambda: Fals
     app.add_url_rule(base + '/payments.csv', endpoint='v2_admin_payments_csv', view_func=export)
     app.add_url_rule(base + '/reverse-payment', endpoint='v2_admin_reverse_payment', view_func=reverse, methods=['POST'])
     app.add_url_rule(base + '/clear-lock', endpoint='v2_admin_clear_lock', view_func=clear_lock, methods=['POST'])
+    app.add_url_rule(base + '/restore-payment', endpoint='v2_admin_restore_payment', view_func=restore, methods=['POST'])
+    app.add_url_rule(base + '/unlock-laptop', endpoint='v2_admin_unlock_laptop', view_func=unlock_laptop, methods=['POST'])

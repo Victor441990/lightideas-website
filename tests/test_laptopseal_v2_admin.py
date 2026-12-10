@@ -176,6 +176,45 @@ class DetailAndExportTests(Base):
         with self.assertRaises(v2.V2Error):
             admin.reverse_payment_action(self.db, 'only-payment', 'again', NOW)                    # already reversed
 
+    def test_a_reversed_payment_shows_its_places_and_laptops_and_can_be_restored(self):
+        acct = make_account(self.db, reference='first-pay')
+        locked_laptop, _ = v2.activate_laptop(self.db, acct, HW, NOW)
+        later = NOW + dt.timedelta(days=3)
+        second = {'status': 'success', 'reference': 'second-pay', 'amount': v2.PRICE_KOBO, 'currency': 'NGN', 'channel': 'bank_transfer',
+                  'paid_at': later.isoformat() + 'Z', 'metadata': {'product': 'laptopseal_v2', 'account_id': acct['_id']},
+                  'customer': {'email': 'ada@example.com'}}
+        v2.record_payment(self.db, acct, second, 'renewal', later)
+        admin.reverse_payment_action(self.db, 'first-pay', 'chargeback', later)
+        detail = admin.account_detail(self.db, acct['_id'], later)
+        by_ref = {p['reference']: p for p in detail['payments']}
+        self.assertEqual((by_ref['first-pay']['status'], by_ref['first-pay']['laptops_tied'], by_ref['first-pay']['places_used']), ('reversed', 1, 1))
+        self.assertEqual((by_ref['second-pay']['open'], by_ref['second-pay']['places']), (True, 50))
+        self.assertEqual((detail['laptops'][0]['locked'], detail['laptops'][0]['payment']), (True, 'first-pay'))
+        self.assertEqual(detail['account']['places_left'], 50)                                  # the reversed payment's unused places are closed
+        self.assertIn('1 laptops locked (payment reversed)', detail['account']['flags'])
+        self.assertIn(acct['email'], [a['email'] for a in admin.overview(self.db, later)['attention']])
+        admin.restore_payment_action(self.db, 'first-pay', later)
+        detail = admin.account_detail(self.db, acct['_id'], later)
+        self.assertFalse(detail['laptops'][0]['locked'])
+        self.assertEqual(detail['account']['places_left'], 99)
+        with self.assertRaises(v2.V2Error) as caught:
+            admin.restore_payment_action(self.db, 'first-pay', later)                            # not reversed any more
+        self.assertEqual(caught.exception.status, 404)
+
+    def test_one_locked_laptop_can_be_unlocked_on_its_own(self):
+        acct = make_account(self.db, reference='only-pay')
+        first, _ = v2.activate_laptop(self.db, acct, HW, NOW)
+        other, _ = v2.activate_laptop(self.db, acct, dict(HW, system_uuid='ZZZZ-2', board_serial='B2-2', disk_serial='D2-2', cpu_id='C2-2'), NOW)
+        v2.reverse_payment(self.db, 'only-pay', NOW)
+        admin.unlock_laptop_action(self.db, first['_id'], NOW)
+        locked = {d['_id']: bool(d.get('locked_at')) for d in self.db.lv2_laptops.find({})}
+        self.assertEqual(locked, {first['_id']: False, other['_id']: True})
+        with self.assertRaises(v2.V2Error) as caught:
+            admin.unlock_laptop_action(self.db, first['_id'], NOW)
+        self.assertEqual(caught.exception.status, 404)
+        with self.assertRaises(v2.V2Error):
+            admin.unlock_laptop_action(self.db, 'lap_nope', NOW)
+
     def test_clearing_a_lock_lets_the_customer_try_again(self):
         acct = make_account(self.db)
         for _ in range(5):
@@ -240,7 +279,8 @@ class RealSiteTests(unittest.TestCase):
         self.assertEqual(self.client.get('/victor-admin/laptopseal-v2').status_code, 302)
         for path in ('/victor-admin/laptopseal-v2/data', '/victor-admin/laptopseal-v2/account/x', '/victor-admin/laptopseal-v2/payments.csv'):
             self.assertEqual(self.client.get(path).status_code, 401, path)
-        for path in ('/victor-admin/laptopseal-v2/reverse-payment', '/victor-admin/laptopseal-v2/clear-lock'):
+        for path in ('/victor-admin/laptopseal-v2/reverse-payment', '/victor-admin/laptopseal-v2/clear-lock',
+                     '/victor-admin/laptopseal-v2/restore-payment', '/victor-admin/laptopseal-v2/unlock-laptop'):
             self.assertEqual(self.client.post(path, json={}).status_code, 401, path)
 
     def test_signed_in_the_page_the_numbers_and_the_export_work(self):
@@ -264,6 +304,8 @@ class RealSiteTests(unittest.TestCase):
     def test_the_two_actions_are_protected_by_name_and_need_the_csrf_token_and_the_password(self):
         self.assertIn('v2_admin_reverse_payment', self.backend.ADMIN_WRITE_ENDPOINTS)
         self.assertIn('v2_admin_clear_lock', self.backend.ADMIN_WRITE_ENDPOINTS)
+        self.assertIn('v2_admin_restore_payment', self.backend.ADMIN_WRITE_ENDPOINTS)
+        self.assertIn('v2_admin_unlock_laptop', self.backend.ADMIN_WRITE_ENDPOINTS)
         account = self.paid()
         self.sign_in()
         payment = self.db.lv2_payments.find_one({})
@@ -278,6 +320,24 @@ class RealSiteTests(unittest.TestCase):
         self.assertEqual((right.status_code, right.get_json()['success']), (200, True))
         self.assertEqual(self.db.lv2_payments.find_one({})['status'], 'reversed')
         self.assertIsNone(self.db.lv2_accounts.find_one({'_id': account['_id']})['access_until'])
+        # and the way back needs the same protections
+        undo = {'reference': payment['reference'], 'password': self.password}
+        self.assertEqual(self.post('/victor-admin/laptopseal-v2/restore-payment', undo, token=None).status_code, 400)
+        self.assertEqual(self.post('/victor-admin/laptopseal-v2/restore-payment', dict(undo, password='nope')).status_code, 403)
+        self.assertEqual(self.db.lv2_payments.find_one({})['status'], 'reversed')
+        back = self.post('/victor-admin/laptopseal-v2/restore-payment', undo)
+        self.assertEqual((back.status_code, back.get_json()['success']), (200, True))
+        self.assertEqual(self.db.lv2_payments.find_one({})['status'], 'paid')
+        right_now = dt.datetime.utcnow().replace(microsecond=0)
+        laptop, _ = v2.activate_laptop(self.db, self.db.lv2_accounts.find_one({'_id': account['_id']}), HW, right_now)
+        v2.reverse_payment(self.db, payment['reference'], right_now)
+        no_token = self.post('/victor-admin/laptopseal-v2/unlock-laptop', {'laptop_id': laptop['_id'], 'password': self.password}, token=None)
+        self.assertEqual(no_token.status_code, 400)
+        self.assertEqual(self.post('/victor-admin/laptopseal-v2/unlock-laptop', {'laptop_id': laptop['_id'], 'password': 'nope'}).status_code, 403)
+        self.assertTrue(self.db.lv2_laptops.find_one({'_id': laptop['_id']}).get('locked_at'))
+        done = self.post('/victor-admin/laptopseal-v2/unlock-laptop', {'laptop_id': laptop['_id'], 'password': self.password})
+        self.assertEqual((done.status_code, done.get_json()['success']), (200, True))
+        self.assertFalse(self.db.lv2_laptops.find_one({'_id': laptop['_id']}).get('locked_at'))
 
     def test_guessing_the_administrator_password_through_these_actions_gets_locked_out_like_signing_in(self):
         self.paid()

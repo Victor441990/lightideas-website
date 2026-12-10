@@ -20,10 +20,11 @@ PRICE_KOBO = 200000
 PERIOD = dt.timedelta(days=30)
 CARD_RETRY_MARGIN = dt.timedelta(hours=24)
 MAX_LAPTOPS = 50                            # new-laptop places that come with EACH payment
-# Victor's rule: a laptop works only until the end of the payment it was activated under. With this False, a laptop whose
-# payment has ended stays locked until someone signs in again in the app (that costs no place). Set it True to move such laptops
-# to a newer open payment automatically in the background, so card auto-renewals carry on without anyone signing in again.
-ROLL_LAPTOPS_OVER_AUTOMATICALLY = False
+# A laptop works until the end of the payment it is tied to. With this True (Victor's choice), a background refresh moves a laptop,
+# at no cost, to the open payment that lasts longest, so card auto-renewals carry on without anyone signing in again. (The laptop is
+# then tied to that newer payment, so a reversal of that payment is what locks it.) With False, a laptop whose payment has ended
+# stays locked until someone signs in again in the app, which also costs no place.
+ROLL_LAPTOPS_OVER_AUTOMATICALLY = True
 FLAG_NEW_LAPTOPS_7D = 10
 FLAG_TOTAL_LAPTOPS = 40
 PURPOSE = 'lv2-licence'
@@ -520,6 +521,22 @@ def laptop_plan_end(db, account, laptop):
     return block['period_end'] if block and block.get('status') == 'paid' else None
 
 
+def move_to_later_payment(db, account_id, laptop, now, always_when_ended_only=False):
+    """Moves a laptop to the open payment that lasts longest, if its own payment has ended (or was cleared) or, unless
+    `always_when_ended_only`, if a later-ending payment exists. No place is used. Returns the (possibly updated) laptop."""
+    if 'block' not in laptop:
+        return laptop
+    blocks = open_blocks(db, account_id, now)
+    if not blocks:
+        return laptop
+    current = db.lv2_payments.find_one({'reference': laptop['block']}) if laptop.get('block') else None
+    current_end = current['period_end'] if current and current.get('status') == 'paid' else None
+    ended = current_end is None or current_end <= now
+    if not ended and (always_when_ended_only or blocks[-1]['period_end'] <= current_end):
+        return laptop
+    return retie_laptop(db, account_id, laptop, now)
+
+
 def retie_laptop(db, account_id, laptop, now):
     """Moves a laptop the account has used before to the open block that lasts longest. It costs no place: the laptop was
     already counted when it first drew one."""
@@ -556,10 +573,8 @@ def activate_laptop(db, account, raw_components, now, label=None, app_version=No
             'last_seen': now, 'app_version': app_version or existing.get('app_version'),
             'components': dict(existing.get('components', {}), **parts), 'install': install_hash or existing.get('install')}})
         existing = db.lv2_laptops.find_one({'_id': existing['_id']})
-        if 'block' in existing:
-            end = laptop_licence_end(db, account, existing)
-            if end is None or end <= now:                           # its payment has ended: free move to a newer one
-                existing = retie_laptop(db, account['_id'], existing, now)
+        # An explicit sign-in or payment always moves a laptop whose payment has ended to one that is still running (no place used).
+        existing = move_to_later_payment(db, account['_id'], existing, now, always_when_ended_only=not ROLL_LAPTOPS_OVER_AUTOMATICALLY)
         return existing, False
     block_reference = _draw_place(db, account['_id'], now)
     if block_reference is None:
@@ -634,6 +649,9 @@ def account_flags(db, account, now):
     used = places_summary(db, account['_id'], now)['places_used']
     if used >= FLAG_TOTAL_LAPTOPS:
         flags.append('%d new-laptop places used in current payments' % used)
+    locked = sum(1 for d in everything if d.get('locked_at'))
+    if locked:
+        flags.append('%d laptops locked (payment reversed)' % locked)
     return flags
 
 
@@ -743,10 +761,8 @@ def refresh_licence(db, licence, raw_components, private_key, now, app_version=N
     if not _same_laptop(laptop, parts, install_hash):
         raise V2Error('This licence belongs to a different laptop.', 401, 'wrong_laptop')
     db.lv2_laptops.update_one({'_id': laptop['_id']}, {'$set': {'last_seen': now, 'app_version': app_version or laptop.get('app_version')}})
-    if ROLL_LAPTOPS_OVER_AUTOMATICALLY and 'block' in laptop:
-        end = laptop_licence_end(db, account, laptop)
-        if end is None or end <= now:
-            laptop = retie_laptop(db, account['_id'], laptop, now)
+    if ROLL_LAPTOPS_OVER_AUTOMATICALLY:
+        laptop = move_to_later_payment(db, account['_id'], laptop, now)
     return account, laptop, licence_for(db, account, laptop, private_key, now, raw_components)
 
 

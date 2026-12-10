@@ -50,7 +50,7 @@ ADMIN_WRITE_ENDPOINTS = {
     'laptopcare_mark_used', 'admin_logout', 'biztrack_export',
     'revoke_laptopseal_license', 'owner_master_key_admin',
     'revoke_owner_master_key', 'vendor_unbind_device', 'vendor_regenerate_access',
-    'v2_admin_reverse_payment', 'v2_admin_clear_lock',
+    'v2_admin_reverse_payment', 'v2_admin_clear_lock', 'v2_admin_restore_payment', 'v2_admin_unlock_laptop',
 }
 
 

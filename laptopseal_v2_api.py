@@ -260,9 +260,13 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
         if admin:
             try:
                 send_email(admin, 'LaptopSeal 2.0: %s on payment %s' % (event, reference),
-                           '<p>Paystack reported <b>%s</b> for LaptopSeal payment %s (account %s). Nothing was changed automatically.</p>' % (
+                           '<p>Paystack reported <b>%s</b> for LaptopSeal payment %s (account %s). Nothing was changed automatically.</p>'
+                           '<p>If you decide the money is lost, press <b>Reverse</b> on that payment in the LaptopSeal 2.0 dashboard: the laptops tied to it '
+                           'lock. If a dispute is decided in your favour, press <b>Restore payment</b> and they work again.</p>' % (
                                html.escape(event), html.escape(reference), html.escape(payment['account_id'])),
-                           'Paystack reported %s for LaptopSeal payment %s (account %s). Nothing was changed automatically.' % (
+                           'Paystack reported %s for LaptopSeal payment %s (account %s). Nothing was changed automatically. If you decide the '
+                           'money is lost, press Reverse on that payment in the LaptopSeal 2.0 dashboard: the laptops tied to it lock. If a '
+                           'dispute is decided in your favour, press Restore payment and they work again.' % (
                                event, reference, payment['account_id']))
             except Exception:
                 pass
