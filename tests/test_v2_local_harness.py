@@ -39,6 +39,25 @@ class HarnessTests(unittest.TestCase):
         for name in harness.LAPTOPS:
             self.assertIn('value="%s"' % name, page)
 
+    def test_the_two_laptop_test_controls_show_blocks_reverse_restore_and_fill_places(self):
+        laptop_a = self.client.get('/harness/laptop/A').get_json()
+        _s, started = self.post('/api/v2/signup/start', {'name': 'Test Customer', 'email': 't@example.com', 'phone': '08031234567',
+                                                         'pin': '48213', 'device': 'harness-test-device-1234', 'channel': 'card'})
+        self.pay(started['reference'])
+        self.post('/api/v2/payment/status', {'reference': started['reference'], 'poll_secret': started['poll_secret'],
+                                             'components': laptop_a, 'label': 'Laptop A'})
+        view = self.client.get('/harness/blocks').get_json()
+        self.assertEqual((view['payments'][0]['places'], view['payments'][0]['places_used']), (50, 1))
+        self.assertEqual((view['laptops'][0]['block'], view['laptops'][0]['locked']), (started['reference'], False))
+        self.assertTrue(self.post('/harness/reverse', {'reference': started['reference']})[1]['success'])
+        view = self.client.get('/harness/blocks').get_json()
+        self.assertEqual((view['payments'][0]['status'], view['laptops'][0]['locked']), ('reversed', True))
+        self.assertFalse(self.post('/harness/reverse', {'reference': started['reference']})[1]['success'])      # already reversed
+        self.assertTrue(self.post('/harness/restore', {'reference': started['reference']})[1]['success'])
+        self.assertFalse(self.client.get('/harness/blocks').get_json()['laptops'][0]['locked'])
+        self.post('/harness/set-places-used', {'used': 50})
+        self.assertEqual(self.client.get('/harness/blocks').get_json()['payments'][0]['places_used'], 50)
+
     def test_the_pages_script_is_valid_javascript(self):
         page = self.client.get('/').get_data(as_text=True)
         script = re.search(r'<script>(.*)</script>', page, re.S).group(1)

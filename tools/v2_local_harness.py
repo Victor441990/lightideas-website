@@ -221,6 +221,32 @@ def build_app(paystack, now_offset=None, public_key_file=None):
         payload = v2.verify_licence(data.get('licence') or {}, key.public_key(), now(), data.get('laptop_id'))
         return jsonify({'works': bool(payload), 'valid_until': (payload or {}).get('valid_until')})
 
+    @app.route('/harness/blocks')
+    def blocks_view():
+        """Test only: every payment with its places, and every laptop with the payment it is tied to."""
+        payments = [{'reference': p['reference'], 'status': p.get('status'), 'places': p.get('places'), 'places_used': p.get('places_used', 0),
+                     'period_end': v2.iso(p['period_end'])} for p in db.lv2_payments.find({}).sort('paid_at', 1)]
+        laptops = [{'id': d['_id'], 'label': d.get('label'), 'block': d.get('block'), 'locked': bool(d.get('locked_at')),
+                    'removed': bool(d.get('removed_at'))} for d in db.lv2_laptops.find({}).sort('first_seen', 1)]
+        return jsonify({'payments': payments, 'laptops': laptops})
+
+    @app.route('/harness/reverse', methods=['POST'])
+    def reverse_now():
+        reference = (request.get_json(silent=True) or {}).get('reference')
+        return jsonify({'success': v2.reverse_payment(db, reference, now(), 'test page') is not None})
+
+    @app.route('/harness/restore', methods=['POST'])
+    def restore_now():
+        reference = (request.get_json(silent=True) or {}).get('reference')
+        return jsonify({'success': v2.unreverse_payment(db, reference, now()) is not None})
+
+    @app.route('/harness/set-places-used', methods=['POST'])
+    def set_places_used():
+        """Test only: pretend every running payment has already used N of its places (to try the limit without 50 laptops)."""
+        used = int((request.get_json(silent=True) or {}).get('used') or 0)
+        db.lv2_payments.update_many({'status': 'paid'}, {'$set': {'places_used': used}})
+        return jsonify({'success': True})
+
     @app.route('/harness/usage', methods=['POST'])
     def usage():
         return jsonify({'success': True})
