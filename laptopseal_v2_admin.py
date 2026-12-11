@@ -160,6 +160,7 @@ def account_detail(db, account_id, now):
         laptops.append({'id': laptop['_id'], 'label': laptop.get('label') or 'Laptop', 'first_seen': _iso(laptop['first_seen']),
                         'last_seen': _iso(laptop['last_seen']), 'removed': bool(laptop.get('removed_at')), 'weak': bool(laptop.get('weak')),
                         'locked': bool(laptop.get('locked_at')), 'payment': laptop.get('block'),
+                        'main': laptop['_id'] == v2.main_laptop_id(db, account['_id']),
                         'works_until': _iso(v2.laptop_plan_end(db, account, laptop)),
                         'app_version': laptop.get('app_version'), 'usage_events': len(events),
                         'last_check': (max(events, key=lambda e: e['at'])['check'] if events else None),

@@ -35,6 +35,10 @@ PIN_ITERATIONS_DEFAULT = 30_000
 PIN_ITERATIONS = PIN_ITERATIONS_DEFAULT      # tests may lower this; the default is what ships
 SIGNUP_HOLD = dt.timedelta(minutes=30)      # a half-finished sign-up cannot be taken over by another device for this long
 RESET_COOLDOWN = dt.timedelta(seconds=60)
+# A laptop that is not the main laptop can ask to become it. It takes effect after this wait, so the owner (or the current main
+# laptop) has time to notice the email and cancel. Set to dt.timedelta(0) to make takeover instant.
+MAIN_TAKEOVER_DELAY = dt.timedelta(hours=24)
+MAIN_TAKEOVER_COOLDOWN = dt.timedelta(hours=1)      # after the main laptop cancels a request, nobody can ask again for this long
 RESET_EMAILS_PER_HOUR = 5
 COMPONENT_NAMES = ('system_uuid', 'board_serial', 'disk_serial', 'cpu_id')
 MIN_COMPONENT_MATCHES = 2
@@ -572,6 +576,8 @@ def activate_laptop(db, account, raw_components, now, label=None, app_version=No
         db.lv2_laptops.update_one({'_id': existing['_id']}, {'$set': {
             'last_seen': now, 'app_version': app_version or existing.get('app_version'),
             'components': dict(existing.get('components', {}), **parts), 'install': install_hash or existing.get('install')}})
+        if label:
+            db.lv2_laptops.update_one({'_id': existing['_id']}, {'$set': {'label': clean_label(label)}})
         existing = db.lv2_laptops.find_one({'_id': existing['_id']})
         # An explicit sign-in or payment always moves a laptop whose payment has ended to one that is still running (no place used).
         existing = move_to_later_payment(db, account['_id'], existing, now, always_when_ended_only=not ROLL_LAPTOPS_OVER_AUTOMATICALLY)
@@ -585,12 +591,14 @@ def activate_laptop(db, account, raw_components, now, label=None, app_version=No
         laptop_id = 'lap_' + secrets.token_hex(10)
         db.lv2_laptops.insert_one({'_id': laptop_id, 'account_id': account['_id'], 'components': parts,
                                    'install': install_hash, 'weak': len(parts) < MIN_COMPONENT_MATCHES,
-                                   'label': (label or '')[:60], 'first_seen': now, 'last_seen': now,
+                                   'label': clean_label(label), 'first_seen': now, 'last_seen': now,
                                    'removed_at': None, 'app_version': app_version, 'block': block_reference})
         created = True
     except Exception:
         db.lv2_payments.update_one({'reference': block_reference}, {'$inc': {'places_used': -1}})
         raise
+    # The laptop that creates the account (the first one) is its main laptop: only it can remove and restore the others.
+    db.lv2_accounts.update_one({'_id': account['_id'], 'main_laptop_id': {'$exists': False}}, {'$set': {'main_laptop_id': laptop_id}})
     db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'laptop_activated', 'laptop_id': laptop_id,
                              'reference': block_reference})
     if notify:
@@ -611,6 +619,122 @@ def clear_laptop_lock(db, laptop_id, now):
         raise V2Error('That laptop is not locked.', 404)
     db.lv2_audit.insert_one({'at': now, 'account_id': laptop['account_id'], 'event': 'laptop_lock_cleared', 'laptop_id': laptop_id})
     return laptop
+
+
+def clean_label(text):
+    """A laptop's display name: the Windows computer name and model the app reports. Plain text only, 60 characters."""
+    cleaned = ''.join(ch for ch in str(text or '') if ch.isprintable())
+    return ' '.join(cleaned.split())[:60]
+
+
+def main_laptop_id(db, account_id):
+    """The main laptop of an account. Accounts made before this rule existed use their earliest laptop that still works."""
+    account = db.lv2_accounts.find_one({'_id': account_id}) or {}
+    if account.get('main_laptop_id'):
+        return account['main_laptop_id']
+    laptops = sorted(db.lv2_laptops.find({'account_id': account_id}), key=lambda d: d['first_seen'])
+    pick = next((d for d in laptops if not d.get('removed_at') and not d.get('locked_at')), laptops[0] if laptops else None)
+    if pick is None:
+        return None
+    db.lv2_accounts.update_one({'_id': account_id, 'main_laptop_id': {'$exists': False}}, {'$set': {'main_laptop_id': pick['_id']}})
+    return (db.lv2_accounts.find_one({'_id': account_id}) or {}).get('main_laptop_id')
+
+
+def settle_takeover(db, account_id, now, notify=None):
+    """Completes a main-laptop takeover whose wait is over. Safe to call as often as you like. Returns the account."""
+    account = db.lv2_accounts.find_one({'_id': account_id})
+    pending = (account or {}).get('main_takeover')
+    if not pending or pending['ready_at'] > now:
+        return account
+    taken = db.lv2_accounts.find_one_and_update(
+        {'_id': account_id, 'main_takeover.laptop_id': pending['laptop_id']}, {'$unset': {'main_takeover': ''}})
+    if taken is None:
+        return db.lv2_accounts.find_one({'_id': account_id})
+    laptop = db.lv2_laptops.find_one({'_id': pending['laptop_id'], 'account_id': account_id})
+    if laptop and not laptop.get('removed_at') and not laptop.get('locked_at'):
+        db.lv2_accounts.update_one({'_id': account_id}, {'$set': {'main_laptop_id': laptop['_id']}})
+        db.lv2_audit.insert_one({'at': now, 'account_id': account_id, 'event': 'main_laptop_taken_over', 'laptop_id': laptop['_id']})
+        if notify:
+            try:
+                notify(account, 'taken_over', laptop.get('label') or 'a laptop', now)
+            except Exception:
+                pass
+    return db.lv2_accounts.find_one({'_id': account_id})
+
+
+def require_main(db, account, laptop, now, notify=None):
+    """Only the main laptop may remove or restore other laptops. Returns the fresh account."""
+    fresh = settle_takeover(db, account['_id'], now, notify)
+    if main_laptop_id(db, account['_id']) != laptop['_id']:
+        raise V2Error('Only the main laptop of this account can do that. On this laptop you can ask to become the main laptop '
+                      'from My Account.', 403, 'not_main')
+    return fresh
+
+
+def remove_laptop_as(db, account, caller, laptop_id, now, notify=None):
+    require_main(db, account, caller, now, notify)
+    if main_laptop_id(db, account['_id']) == laptop_id:
+        raise V2Error('The main laptop cannot be removed. Make another laptop the main laptop first.', 409, 'main_laptop')
+    remove_laptop(db, account['_id'], laptop_id, now)
+
+
+def restore_laptop_as(db, account, caller, laptop_id, now, notify=None):
+    require_main(db, account, caller, now, notify)
+    restore_laptop(db, account['_id'], laptop_id, now)
+
+
+def request_main_takeover(db, account, laptop, now, notify=None):
+    """A laptop that is not the main laptop asks to become it. Nothing changes until the wait is over; the owner is emailed
+    straight away and the main laptop can cancel."""
+    fresh = settle_takeover(db, account['_id'], now, notify)
+    mid = main_laptop_id(db, account['_id'])
+    fresh = db.lv2_accounts.find_one({'_id': account['_id']})
+    if mid == laptop['_id']:
+        raise V2Error('This is already the main laptop.', 409, 'already_main')
+    pending = fresh.get('main_takeover')
+    if pending and pending['laptop_id'] == laptop['_id']:
+        return pending
+    if pending:
+        raise V2Error('Another laptop has already asked to become the main laptop. Please wait for that to finish or be cancelled.',
+                      409, 'takeover_pending')
+    if fresh.get('main_takeover_blocked_until') and fresh['main_takeover_blocked_until'] > now:
+        raise V2Error('A request was cancelled recently. Please try again later.', 429, 'takeover_cooldown')
+    pending = {'laptop_id': laptop['_id'], 'label': laptop.get('label') or 'a laptop', 'requested_at': now, 'ready_at': now + MAIN_TAKEOVER_DELAY}
+    db.lv2_accounts.update_one({'_id': account['_id'], 'main_takeover': {'$exists': False}}, {'$set': {'main_takeover': pending}})
+    db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'main_takeover_requested', 'laptop_id': laptop['_id']})
+    if notify:
+        try:
+            notify(fresh, 'requested', pending['label'], pending['ready_at'])
+        except Exception:
+            pass
+    return pending
+
+
+def cancel_main_takeover(db, account, caller, now, notify=None):
+    require_main(db, account, caller, now, notify)
+    cancelled = db.lv2_accounts.find_one_and_update(
+        {'_id': account['_id'], 'main_takeover': {'$exists': True}},
+        {'$unset': {'main_takeover': ''}, '$set': {'main_takeover_blocked_until': now + MAIN_TAKEOVER_COOLDOWN}})
+    if cancelled is None:
+        raise V2Error('Nothing is waiting to be cancelled.', 404, 'no_takeover')
+    db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'main_takeover_cancelled'})
+
+
+def hand_over_main(db, account, caller, target_id, now, notify=None):
+    """The main laptop gives the role to another working laptop on the account, at once."""
+    require_main(db, account, caller, now, notify)
+    target = db.lv2_laptops.find_one({'_id': str(target_id or ''), 'account_id': account['_id']})
+    if not target or target.get('removed_at') or target.get('locked_at'):
+        raise V2Error('That laptop is not available to become the main laptop.', 404, 'bad_target')
+    if target['_id'] == caller['_id']:
+        raise V2Error('This is already the main laptop.', 409, 'already_main')
+    db.lv2_accounts.update_one({'_id': account['_id']}, {'$set': {'main_laptop_id': target['_id']}, '$unset': {'main_takeover': ''}})
+    db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'main_laptop_handed_over', 'laptop_id': target['_id']})
+    if notify:
+        try:
+            notify(account, 'handed_over', target.get('label') or 'a laptop', now)
+        except Exception:
+            pass
 
 
 def remove_laptop(db, account_id, laptop_id, now):
@@ -652,6 +776,8 @@ def account_flags(db, account, now):
     locked = sum(1 for d in everything if d.get('locked_at'))
     if locked:
         flags.append('%d laptops locked (payment reversed)' % locked)
+    if account.get('main_takeover'):
+        flags.append('main laptop change waiting')
     return flags
 
 
@@ -754,13 +880,16 @@ def sign_in(db, identifier, pin, raw_components, private_key, now, notify=None, 
     return account, laptop, licence_for(db, account, laptop, private_key, now, raw_components)
 
 
-def refresh_licence(db, licence, raw_components, private_key, now, app_version=None):
+def refresh_licence(db, licence, raw_components, private_key, now, app_version=None, label=None):
     """Background renewal of a laptop's licence. Needs the old licence and the laptop itself, not the code."""
     account, laptop = licence_session(db, licence, private_key.public_key(), now, ignore_expiry=True)
     parts, install_hash = normalise_components(raw_components)
     if not _same_laptop(laptop, parts, install_hash):
         raise V2Error('This licence belongs to a different laptop.', 401, 'wrong_laptop')
-    db.lv2_laptops.update_one({'_id': laptop['_id']}, {'$set': {'last_seen': now, 'app_version': app_version or laptop.get('app_version')}})
+    changes = {'last_seen': now, 'app_version': app_version or laptop.get('app_version')}
+    if label:
+        changes['label'] = clean_label(label)
+    db.lv2_laptops.update_one({'_id': laptop['_id']}, {'$set': changes})
     if ROLL_LAPTOPS_OVER_AUTOMATICALLY:
         laptop = move_to_later_payment(db, account['_id'], laptop, now)
     return account, laptop, licence_for(db, account, laptop, private_key, now, raw_components)
@@ -784,7 +913,8 @@ def change_pin(db, account, new_pin, now):
     problem = pin_problem(new_pin)
     if problem:
         raise V2Error(problem)
-    db.lv2_accounts.update_one({'_id': account['_id']}, {'$set': {'pin_hash': hash_pin(new_pin), 'pin_changed_at': now}})
+    db.lv2_accounts.update_one({'_id': account['_id']}, {'$set': {'pin_hash': hash_pin(new_pin), 'pin_changed_at': now},
+                                                          '$unset': {'main_takeover': ''}})
     clear_attempts(db, account['email'], account['phone'])
     db.lv2_audit.insert_one({'at': now, 'account_id': account['_id'], 'event': 'pin_changed'})
 

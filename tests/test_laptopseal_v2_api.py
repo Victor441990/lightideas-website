@@ -361,6 +361,146 @@ class SignInTests(ApiBase):
         self.assertEqual(self.post('account/laptops/restore', dict(base, pin='48213'))[0], 404)            # nothing to restore
 
 
+THIRD = dict(HW2, system_uuid='CCCC-3333-UUID', board_serial='BOARD-THREE-3', disk_serial='DISK-THREE-33', cpu_id='CPUTHREE0003', install_id='install-ccccccccccccccc')
+
+
+class MainLaptopTests(ApiBase):
+    """The laptop that creates the account is its main laptop. Only it removes or restores others; others can ask to take over."""
+
+    def setUp(self):
+        super().setUp()
+        self.started, self.done = self.signup_and_pay()
+        self.a = self.done['licence']
+        second = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2, 'label': 'SHOP-PC · Lenovo X390'})[1]
+        self.b, self.b_id = second['licence'], second['laptop_id']
+        self.a_id = self.done['laptop_id']
+
+    def view(self, licence):
+        return self.post('account', {'licence': licence})[1]
+
+    def ask(self, licence, pin='48213'):
+        return self.post('account/main/request', {'licence': licence, 'pin': pin})
+
+    def test_the_laptop_that_created_the_account_is_the_main_laptop(self):
+        view_a, view_b = self.view(self.a), self.view(self.b)
+        self.assertEqual((view_a['is_main'], view_b['is_main']), (True, False))
+        self.assertEqual(view_a['main_laptop_id'], self.a_id)
+        self.assertEqual({row['id']: row['main'] for row in view_a['laptops']}, {self.a_id: True, self.b_id: False})
+
+    def test_only_the_main_laptop_can_remove_or_restore_and_the_main_laptop_cannot_be_removed(self):
+        third = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': THIRD})[1]
+        status, answer = self.post('account/laptops/remove', {'licence': self.b, 'pin': '48213', 'laptop_id': third['laptop_id']})
+        self.assertEqual((status, answer['code']), (403, 'not_main'))
+        status, answer = self.post('account/laptops/remove', {'licence': self.b, 'pin': '48213', 'laptop_id': self.a_id})
+        self.assertEqual((status, answer['code']), (403, 'not_main'))               # nobody else can remove the main laptop
+        status, answer = self.post('account/laptops/remove', {'licence': self.a, 'pin': '48213', 'laptop_id': self.a_id})
+        self.assertEqual((status, answer['code']), (409, 'main_laptop'))            # and it cannot remove itself
+        self.assertEqual(self.post('account/laptops/remove', {'licence': self.a, 'pin': '48213', 'laptop_id': third['laptop_id']})[0], 200)
+        status, answer = self.post('account/laptops/restore', {'licence': self.b, 'pin': '48213', 'laptop_id': third['laptop_id']})
+        self.assertEqual((status, answer['code']), (403, 'not_main'))
+        self.assertEqual(self.post('account/laptops/restore', {'licence': self.a, 'pin': '48213', 'laptop_id': third['laptop_id']})[0], 200)
+        self.assertTrue(self.view(self.a)['laptops'])                               # nothing was removed by the refused attempts
+
+    def test_asking_to_become_main_does_nothing_until_the_wait_is_over_and_the_owner_is_emailed(self):
+        status, answer = self.ask(self.b)
+        self.assertEqual(status, 200)
+        self.assertEqual(answer['ready_at'], v2.iso(NOW + dt.timedelta(hours=24)))
+        notices = [m for m in self.mail if 'new main laptop was requested' in m[1]]
+        self.assertEqual((len(notices), notices[0][0]), (1, 'ada@example.com'))
+        self.assertIn('SHOP-PC', notices[0][2])
+        self.assertFalse(self.view(self.b)['is_main'])
+        self.assertEqual(self.post('account/laptops/remove', {'licence': self.b, 'pin': '48213', 'laptop_id': self.a_id})[1]['code'], 'not_main')
+        pending_a, pending_b = self.view(self.a)['main_takeover'], self.view(self.b)['main_takeover']
+        self.assertEqual((pending_a['by_this_laptop'], pending_b['by_this_laptop'], pending_a['laptop_id']), (False, True, self.b_id))
+        self.clock['now'] = NOW + dt.timedelta(hours=23, minutes=59)
+        self.assertFalse(self.view(self.b)['is_main'])
+        self.clock['now'] = NOW + dt.timedelta(hours=24, minutes=1)
+        after = self.view(self.b)
+        self.assertEqual((after['is_main'], after['main_takeover']), (True, None))
+        self.assertEqual(self.view(self.a)['is_main'], False)
+        self.assertTrue([m for m in self.mail if 'main laptop changed' in m[1]])
+        self.assertEqual(self.post('account/laptops/remove', {'licence': self.a, 'pin': '48213', 'laptop_id': self.b_id})[1]['code'], 'not_main')
+        self.assertEqual(self.post('account/laptops/remove', {'licence': self.b, 'pin': '48213', 'laptop_id': self.a_id})[0], 200)   # the new main can
+
+    def test_a_takeover_needs_the_code_and_cannot_be_started_by_the_main_laptop_or_stacked(self):
+        self.assertEqual(self.ask(self.b, pin='11222')[0], 401)
+        self.assertEqual(self.ask(self.a)[1]['code'], 'already_main')
+        first = self.ask(self.b)[1]
+        again = self.ask(self.b)[1]
+        self.assertEqual(first['ready_at'], again['ready_at'])                       # asking twice changes nothing
+        third = self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': THIRD})[1]
+        status, answer = self.ask(third['licence'])
+        self.assertEqual((status, answer['code']), (409, 'takeover_pending'))
+
+    def test_the_main_laptop_can_cancel_and_nobody_can_ask_again_for_an_hour(self):
+        self.ask(self.b)
+        status, answer = self.post('account/main/cancel', {'licence': self.b, 'pin': '48213'})
+        self.assertEqual((status, answer['code']), (403, 'not_main'))                # only the main laptop can cancel
+        self.assertEqual(self.post('account/main/cancel', {'licence': self.a, 'pin': '48213'})[0], 200)
+        self.assertIsNone(self.view(self.a)['main_takeover'])
+        self.assertEqual(self.post('account/main/cancel', {'licence': self.a, 'pin': '48213'})[1]['code'], 'no_takeover')
+        self.assertEqual(self.ask(self.b)[1]['code'], 'takeover_cooldown')
+        self.clock['now'] = NOW + dt.timedelta(hours=1, minutes=1)
+        self.assertEqual(self.ask(self.b)[0], 200)
+
+    def test_changing_the_code_cancels_a_waiting_takeover(self):
+        self.ask(self.b)
+        self.assertEqual(self.post('account/pin/change', {'licence': self.a, 'pin': '48213', 'new_pin': '73519'})[0], 200)
+        self.assertIsNone(self.view(self.a)['main_takeover'])
+        self.clock['now'] = NOW + dt.timedelta(hours=25)
+        self.assertFalse(self.view(self.b)['is_main'])                                # the request died with the old code
+
+    def test_the_main_laptop_can_hand_over_at_once_but_only_to_a_working_laptop(self):
+        self.assertEqual(self.post('account/main/handover', {'licence': self.b, 'pin': '48213', 'laptop_id': self.b_id})[1]['code'], 'not_main')
+        self.assertEqual(self.post('account/main/handover', {'licence': self.a, 'pin': '48213', 'laptop_id': self.a_id})[1]['code'], 'already_main')
+        self.assertEqual(self.post('account/main/handover', {'licence': self.a, 'pin': '48213', 'laptop_id': 'lap_nope'})[1]['code'], 'bad_target')
+        self.post('account/laptops/remove', {'licence': self.a, 'pin': '48213', 'laptop_id': self.b_id})
+        self.assertEqual(self.post('account/main/handover', {'licence': self.a, 'pin': '48213', 'laptop_id': self.b_id})[1]['code'], 'bad_target')   # a removed laptop cannot be main
+        self.post('account/laptops/restore', {'licence': self.a, 'pin': '48213', 'laptop_id': self.b_id})
+        self.assertEqual(self.post('account/main/handover', {'licence': self.a, 'pin': '48213', 'laptop_id': self.b_id})[0], 200)
+        self.assertEqual((self.view(self.b)['is_main'], self.view(self.a)['is_main']), (True, False))
+        self.assertTrue([m for m in self.mail if 'main laptop changed' in m[1]])
+
+    def test_a_laptop_removed_while_waiting_does_not_become_main(self):
+        self.ask(self.b)
+        self.assertEqual(self.post('account/laptops/remove', {'licence': self.a, 'pin': '48213', 'laptop_id': self.b_id})[0], 200)
+        self.clock['now'] = NOW + dt.timedelta(hours=25)
+        view = self.view(self.a)
+        self.assertEqual((view['is_main'], view['main_takeover']), (True, None))
+
+    def test_the_wait_can_be_changed_in_one_place(self):
+        with mock.patch.object(v2, 'MAIN_TAKEOVER_DELAY', dt.timedelta(minutes=5)):
+            self.assertEqual(self.ask(self.b)[1]['ready_at'], v2.iso(NOW + dt.timedelta(minutes=5)))
+        self.clock['now'] = NOW + dt.timedelta(minutes=6)
+        self.assertTrue(self.view(self.b)['is_main'])
+
+    def test_laptops_show_their_windows_name_and_it_follows_the_laptop(self):
+        names = {row['id']: row['label'] for row in self.view(self.a)['laptops']}
+        self.assertEqual(names[self.b_id], 'SHOP-PC · Lenovo X390')
+        self.post('licence/refresh', {'licence': self.b, 'components': HW2, 'label': 'SHOP-PC-2 · Lenovo X390'})
+        self.assertEqual({row['id']: row['label'] for row in self.view(self.a)['laptops']}[self.b_id], 'SHOP-PC-2 · Lenovo X390')
+        self.post('signin', {'identifier': 'ada@example.com', 'pin': '48213', 'components': HW2, 'label': 'x' * 90 + '\x00\x07'})
+        label = {row['id']: row['label'] for row in self.view(self.a)['laptops']}[self.b_id]
+        self.assertEqual((len(label), '\x00' in label), (60, False))
+        self.assertEqual(v2.clean_label('  A\x00B \n C  '), 'AB C')
+
+    def test_the_quick_check_says_yes_to_a_good_laptop_and_stops_a_removed_or_locked_one_at_once(self):
+        self.assertEqual(self.post('licence/check', {'licence': self.b})[1], {'success': True, 'allowed': True})
+        self.assertEqual(self.post('account/laptops/remove', {'licence': self.a, 'pin': '48213', 'laptop_id': self.b_id})[0], 200)
+        status, answer = self.post('licence/check', {'licence': self.b})
+        self.assertEqual((status, answer['code']), (401, 'removed'))
+        self.assertEqual(self.post('account/laptops/restore', {'licence': self.a, 'pin': '48213', 'laptop_id': self.b_id})[0], 200)
+        self.assertEqual(self.post('licence/check', {'licence': self.b})[0], 200)       # restore is just as quick
+        v2.reverse_payment(self.db, self.started['reference'], NOW, 'test')
+        status, answer = self.post('licence/check', {'licence': self.b})
+        self.assertEqual((status, answer['code']), (401, 'laptop_locked'))
+        self.assertEqual(self.post('licence/check', {'licence': {'payload': {}, 'signature': 'x'}})[1]['code'], 'bad_licence')
+
+    def test_the_quick_check_allows_many_calls_because_a_shop_shares_one_connection(self):
+        results = {self.post('licence/check', {'licence': self.a})[0] for _ in range(200)}
+        self.assertEqual(results, {200})                                              # the refresh limit (120 an hour) would have stopped this
+
+
 class RenewalTimerTests(ApiBase):
     SECRET = 'timer-secret-for-tests'
 

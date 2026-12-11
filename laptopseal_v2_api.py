@@ -124,6 +124,21 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
         send_email(account['email'], 'New laptop activated on your LaptopSeal account',
                    '<p>' + html.escape(text).replace('\n', '<br>') + '</p>', text)
 
+    def notify_main(account, kind, label, when):
+        label = label or 'a laptop'
+        if kind == 'requested':
+            text = ('A request was made to make "%s" the main laptop of your LaptopSeal account.\n\nIt will take effect on %s unless it is cancelled '
+                    'from the current main laptop (My Account) or you change your 5-digit code.\n\nIf this was you, you do not need to do anything.'
+                    % (label, _lagos(when)))
+            subject = 'A new main laptop was requested on your LaptopSeal account'
+        elif kind == 'taken_over':
+            text = '"%s" is now the main laptop of your LaptopSeal account. If this was not you, change your 5-digit code in My Account.' % label
+            subject = 'Your LaptopSeal main laptop changed'
+        else:
+            text = '"%s" is now the main laptop of your LaptopSeal account, handed over from the previous main laptop.' % label
+            subject = 'Your LaptopSeal main laptop changed'
+        send_email(account['email'], subject, '<p>' + html.escape(text).replace('\n', '<br>') + '</p>', text)
+
     def licence_payload(account, laptop, licence):
         return {'success': True, 'licence': licence, 'account': summary(account), 'laptop_id': laptop['_id']}
 
@@ -288,8 +303,17 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
         limit('refresh', 120)
         data = body()
         account, laptop, licence = v2.refresh_licence(db(), data.get('licence'), data.get('components'), load_key(), clock(),
-                                                      data.get('app_version'))
+                                                      data.get('app_version'), data.get('label'))
         return jsonify(licence_payload(account, laptop, licence))
+
+    @blueprint.route('/licence/check', methods=['POST'])
+    def licence_check():
+        """The app asks this right before a paid module runs (and now and then while one is running). It is deliberately light:
+        one signature check and one read. It answers 401 'removed' / 'laptop_locked' for a laptop that must stop working now.
+        The allowance is high because a shop can have many laptops behind one internet connection."""
+        limit('check', 6000)
+        _account, _laptop = session_from_licence(body())
+        return jsonify({'success': True, 'allowed': True})
 
     # ---------------------------------------------------------------- my account
     def session_from_licence(data):
@@ -300,12 +324,19 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
         limit('account', 120)
         account, laptop = session_from_licence(body())
         now = clock()
+        account = v2.settle_takeover(db(), account['_id'], now, notify_main) or account
+        main_id = v2.main_laptop_id(db(), account['_id'])
         def row(d):
             ends = v2.laptop_plan_end(db(), account, d)
             return {'id': d['_id'], 'label': d.get('label') or 'Laptop', 'first_seen': v2.iso(d['first_seen']),
                     'last_seen': v2.iso(d['last_seen']), 'this_laptop': d['_id'] == laptop['_id'],
-                    'works_until': v2.iso(ends), 'locked': bool(d.get('locked_at'))}
+                    'works_until': v2.iso(ends), 'locked': bool(d.get('locked_at')), 'main': d['_id'] == main_id}
+        pending = account.get('main_takeover')
         result = summary(account)
+        result.update({'is_main': laptop['_id'] == main_id, 'main_laptop_id': main_id,
+                       'main_takeover': ({'laptop_id': pending['laptop_id'], 'label': pending.get('label'), 'ready_at': v2.iso(pending['ready_at']),
+                                          'by_this_laptop': pending['laptop_id'] == laptop['_id']} if pending else None),
+                       'takeover_wait_hours': int(v2.MAIN_TAKEOVER_DELAY.total_seconds() // 3600)})
         # Places belong to payments: each payment gives 50 new-laptop places for its own 30 days. Removing a laptop does not
         # give its place back, and a laptop the account has used before never needs a new place.
         places = v2.places_summary(db(), account['_id'], now)
@@ -326,16 +357,38 @@ def register_v2_api(app, get_db, send_email, *, paystack=None, signing_key_loade
     def laptop_remove():
         limit('manage', 60)
         data = body()
-        account, _laptop = pin_checked_session(data)
-        v2.remove_laptop(db(), account['_id'], str(data.get('laptop_id') or ''), clock())
+        account, laptop = pin_checked_session(data)
+        v2.remove_laptop_as(db(), account, laptop, str(data.get('laptop_id') or ''), clock(), notify_main)
         return jsonify({'success': True})
 
     @blueprint.route('/account/laptops/restore', methods=['POST'])
     def laptop_restore():
         limit('manage', 60)
         data = body()
-        account, _laptop = pin_checked_session(data)
-        v2.restore_laptop(db(), account['_id'], str(data.get('laptop_id') or ''), clock())
+        account, laptop = pin_checked_session(data)
+        v2.restore_laptop_as(db(), account, laptop, str(data.get('laptop_id') or ''), clock(), notify_main)
+        return jsonify({'success': True})
+
+    @blueprint.route('/account/main/request', methods=['POST'])
+    def main_request():
+        limit('manage', 60)
+        account, laptop = pin_checked_session(body())
+        pending = v2.request_main_takeover(db(), account, laptop, clock(), notify_main)
+        return jsonify({'success': True, 'ready_at': v2.iso(pending['ready_at'])})
+
+    @blueprint.route('/account/main/cancel', methods=['POST'])
+    def main_cancel():
+        limit('manage', 60)
+        account, laptop = pin_checked_session(body())
+        v2.cancel_main_takeover(db(), account, laptop, clock(), notify_main)
+        return jsonify({'success': True})
+
+    @blueprint.route('/account/main/handover', methods=['POST'])
+    def main_handover():
+        limit('manage', 60)
+        data = body()
+        account, laptop = pin_checked_session(data)
+        v2.hand_over_main(db(), account, laptop, data.get('laptop_id'), clock(), notify_main)
         return jsonify({'success': True})
 
     @blueprint.route('/account/pin/change', methods=['POST'])
