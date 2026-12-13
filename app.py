@@ -2522,12 +2522,12 @@ def guide_alias():
 
 
 # ── LaptopSeal installer + auto-update (hosted permanently on GitHub Releases)
-LAPTOPSEAL_LATEST_VERSION = '1.0.15'
-LAPTOPSEAL_SETUP_URL = 'https://github.com/Victor441990/lightideas-website/releases/download/v1.0.15/LaptopSeal_Setup.exe'
+LAPTOPSEAL_LATEST_VERSION = '2.0.0'
+LAPTOPSEAL_SETUP_URL = 'https://github.com/Victor441990/lightideas-website/releases/download/v2.0.0/LaptopSeal_Setup.exe'
 # Fingerprint and size of EXACTLY that file. The desktop updater refuses to install a download that
 # does not match both. Make them with tools/release_fingerprint.py and change all three lines together.
-LAPTOPSEAL_SETUP_SHA256 = 'a042e35e39df668561c03f4888ec2272923edb7a7966882b7104eff9403ee764'
-LAPTOPSEAL_SETUP_SIZE = 78442927
+LAPTOPSEAL_SETUP_SHA256 = '5e35fef86da4a8bcd82d1d892c03def44691df95a5ef1e509d1b3895fb1ca84f'
+LAPTOPSEAL_SETUP_SIZE = 78594426
 @app.route('/laptopseal/download')
 def laptopseal_download():
     user_agent = request.headers.get('User-Agent', '').lower()
@@ -2543,7 +2543,7 @@ def laptopseal_version():
         'url':     LAPTOPSEAL_SETUP_URL,
         'sha256':  LAPTOPSEAL_SETUP_SHA256,
         'size':    LAPTOPSEAL_SETUP_SIZE,
-        'notes':   "Removes the old hardware driver that Windows Defender warned about, so temperature checks no longer trigger antivirus alerts. Clearer SSD wording when a drive does not report its life left, and a local diagnostic log in Settings that records why a check could not run."
+        'notes':   "LaptopSeal 2.0: create your account inside the app (2,000 naira for 30 days, 50 places for new laptops with each payment) and sign in on your other laptops with your email or phone and 5-digit code. Faster Windows Status, Wi-Fi/Bluetooth, Webcam/Microphone and SSD checks that say 'Could not check' instead of 'Not found' when Windows is slow, and it now works on a freshly installed Windows."
     })
 
 from laptopseal_vendor_api import register_vendor_api
